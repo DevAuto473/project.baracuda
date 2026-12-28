@@ -4,8 +4,8 @@ import { t, getLang, initLang, setLang } from './i18n.js?v=__BUILD__';
 import { NetViz } from './netviz.js?v=__BUILD__';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
-// Barracuda always plays at full strength, in its strange style (switched on in engine-worker.js),
-// up to 3 seconds per move (it used to be 5: with traps and attack search every reply felt like a freeze). Draws cost it CONTEMPT centipawns, so it plays for the win.
+// Barracuda always plays at full strength; the player chooses how it plays (see playOptions), not how well.
+// Up to 3 seconds per move (it used to be 5: with traps and attack search every reply felt like a freeze). Draws cost it CONTEMPT centipawns, so it plays for the win.
 const ENGINE = { depth: 64, ms: 3000 };
 const CONTEMPT = 40;
 
@@ -118,10 +118,16 @@ const model = (() => {
 const saveModel = () => { try { localStorage.setItem(MODEL_KEY, JSON.stringify(model)); } catch (_) { /* private mode */ } };
 // 0..100; starts at 50 and follows the player's record (Laplace-smoothed), never below 15
 const trapLevel = () => Math.max(15, Math.round(100 * (model.falls + 1) / (model.chances + 2)));
+// How it plays, from the four selects; read before every search, so a change counts from its next move.
+const AMOUNT = [0, 35, 65, 100];
+const playOptions = () => {
+  const tricky = [0, Math.round(trapLevel() / 2), trapLevel(), 100][Number($('trickySel').value)];
+  return { strange: $('styleSel').value === 'strange', tricky, brilliant: AMOUNT[Number($('brilliantSel').value)], goal: state.goalDone ? 0 : Number($('goalSel').value) }; // once reached, it just finishes the game
+};
 const showNote = (text) => { els.pv.textContent = text; state.noteUntil = performance.now() + 2500; };
 function renderMode() {
-  els.mode.textContent = state.defending === null ? '-' : t(state.defending ? 'modeDefence' : 'modeAttack');
-  els.mode.classList.toggle('attack', state.defending === false);
+  els.mode.textContent = state.defending === null ? '-' : $('styleSel').value === 'classic' ? t('modeClassic') : t(state.defending ? 'modeDefence' : 'modeAttack');
+  els.mode.classList.toggle('attack', state.defending === false && $('styleSel').value !== 'classic');
   els.mode.classList.toggle('defence', state.defending === true);
 }
 function renderRead() {
@@ -144,8 +150,11 @@ async function judgePrediction(uci) {
   renderRead();
   try {
     const before = movesStr().split(' ').slice(0, -1).join(' ');
-    if (p.trap && uci === p.trap) showNote(t('trapSprung', { m: await engine.call('san', state.startFen, before, uci) }));
-    else if (hit) showNote(t('predHit', { m: await engine.call('san', state.startFen, before, uci) }));
+    if (p.trap && uci === p.trap) {
+      if (!/!/.test(state.sans[p.ply - 1])) state.sans[p.ply - 1] += '!?'; // the trap is shown only once it has worked
+      renderMoves();
+      showNote(t('trapSprung', { m: await engine.call('san', state.startFen, before, uci) }));
+    } else if (hit) showNote(t('predHit', { m: await engine.call('san', state.startFen, before, uci) }));
     else if (p.deep) showNote(t('predMiss', { m: await engine.call('san', state.startFen, before, p.deep) }));
   } catch (_) { /* the note is optional */ }
 }
@@ -226,7 +235,7 @@ function renderMoves() {
     const ply = i + (blackStarts ? 1 : 0);
     if (ply % 2 === 0) h += `<li class="no">${first + (ply >> 1)}.</li>`;
     else if (i === 0) h += `<li class="no">${first}.</li><li>…</li>`;
-    h += `<li class="${i === state.sans.length - 1 ? 'cur' : ''}">${san}</li>`;
+    h += `<li class="${i === state.sans.length - 1 ? 'cur' : ''}${san.endsWith('!!') ? ' brill' : ''}">${san}</li>`;
   });
   els.moves.innerHTML = h;
   els.moves.scrollTop = els.moves.scrollHeight;
@@ -306,7 +315,7 @@ async function newGame() {
   state.startFen = customFen || START_FEN;
   state.moves = []; state.sans = []; state.last = null; state.selected = null; state.evalWhite = 0;
   els.pv.innerHTML = '&nbsp;'; els.depth.textContent = '-'; els.nps.textContent = '-'; renderThinking();
-  state.pred = null; state.noteUntil = 0; state.read = { hit: 0, total: 0 }; state.defending = null; renderRead(); renderMode();
+  state.pred = null; state.noteUntil = 0; state.read = { hit: 0, total: 0 }; state.defending = null; state.goalDone = false; renderRead(); renderMode();
   // clear the old game right away instead of after the engine round-trips
   state.fen = state.startFen; state.legal = []; state.status = 'ongoing'; state.inCheck = false;
   render();
@@ -316,16 +325,16 @@ async function newGame() {
   maybeEngineMove();
 }
 
-async function playMove(uci, byEngine, strange = '') {
+async function playMove(uci, byEngine, strange = '', mark = '') {
   const san = await engine.call('san', state.startFen, movesStr(), uci);
   const mover = parseBoard(state.fen)[sqIndex(uci.slice(0, 2))]; // the piece being moved (FEN letter)
   state.moves.push(uci);
-  state.sans.push(san);
+  state.sans.push(san + mark);
   state.last = [sqIndex(uci.slice(0, 2)), sqIndex(uci.slice(2, 4))];
   state.selected = null;
   await refresh();
   render();
-  if (byEngine && viz && mover) viz.decide(mover, strange ? san + '!?' : san); // the chosen piece forms out of the network
+  if (byEngine && viz && mover) viz.decide(mover, mark ? san + mark : strange ? san + '!?' : san); // the chosen piece forms out of the network
   if (strange) showNote(t('styledNote', { m: strange }));
   if (!byEngine) await judgePrediction(uci);
   if (isOver()) handleGameOver();
@@ -341,7 +350,8 @@ async function maybeEngineMove() {
   let res;
   const started = performance.now();
   try {
-    await engine.call('setOpponent', trapLevel(), CONTEMPT);
+    const o = playOptions();
+    await engine.call('setPlay', o.strange ? 1 : 0, o.tricky, o.brilliant, o.goal, CONTEMPT);
     res = await engine.call('search', state.startFen, movesStr(), ENGINE.ms, ENGINE.depth);
   } catch (err) {
     state.thinking = false;
@@ -373,8 +383,18 @@ async function maybeEngineMove() {
     renderMode();
   } catch (_) { /* optional */ }
   const deep = res.split(' ')[5] || ''; // "<best> <score> <depth> <nodes> <best> <expected reply> ..."
-  await playMove(best, true, strange);
-  if (switched && !strange) showNote(t(switched));
+  // what kind of move it was: 32 = a sound sacrifice (Motif bits in search.h), "goal" = what the player asked for
+  let mark = '', note = '';
+  try {
+    const [bits, reached] = (await engine.call('lastTags')).split(' ');
+    const san = await engine.call('san', state.startFen, movesStr(), best);
+    if (Number(bits) & 32) { mark = '!!'; note = t('brilliantNote', { m: san }); }
+    if (reached) state.goalDone = true;
+    if (reached) note = t('goalNote', { g: t('goal' + $('goalSel').value) });
+  } catch (_) { /* optional */ }
+  await playMove(best, true, strange, mark);
+  if (note) showNote(note);
+  else if (switched && !strange) showNote(t(switched));
   if (token !== state.token || isOver()) return;
   // what will the human play now? (kept hidden until they move)
   let human = '';
@@ -563,13 +583,19 @@ function startDrag(e, from, piece) {
 }
 
 // ---------------------------------------------------------------- boot
+const PLAY_SELECTS = [['styleSel', 'style', 'strange'], ['trickySel', 'tricky', '2'], ['brilliantSel', 'brilliant', '2'], ['goalSel', 'goal', '0']];
 function loadSettings() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem('barracuda-settings') || '{}'); } catch (_) { /* storage unavailable */ }
   els.color.value = saved.color || 'w';
+  for (const [id, key, first] of PLAY_SELECTS) {
+    $(id).value = saved[key] ?? first;
+    if (!$(id).value) $(id).value = first; // an option that no longer exists
+  }
+  $('play').dataset.style = $('styleSel').value;
 }
 function saveSettings() {
-  try { localStorage.setItem('barracuda-settings', JSON.stringify({ color: els.color.value })); } catch (_) { /* ignore */ }
+  try { localStorage.setItem('barracuda-settings', JSON.stringify({ color: els.color.value, ...Object.fromEntries(PLAY_SELECTS.map(([id, key]) => [key, $(id).value])) })); } catch (_) { /* ignore */ }
 }
 
 let netInfo = { manifest: null, nnue: false, hasNet: false };
@@ -675,6 +701,7 @@ async function boot() {
   $('undo').onclick = undo;
   $('flip').onclick = () => { state.flipped = !state.flipped; render(); };
   els.color.onchange = saveSettings;
+  for (const [id] of PLAY_SELECTS) $(id).onchange = () => { if (id === 'goalSel') state.goalDone = false; $('play').dataset.style = $('styleSel').value; saveSettings(); renderMode(); if (viz) { viz.resize(); } };
 }
 
 boot();

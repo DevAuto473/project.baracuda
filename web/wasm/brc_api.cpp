@@ -42,6 +42,7 @@ bool g_last_styled = false;
 std::string g_last_objective;
 std::string g_last_trap;
 bool g_last_defending = false;
+std::string g_last_tags;
 std::shared_ptr<const HumanModel> g_human;
 std::unique_ptr<Search> g_predictor; // separate small search: predicting never disturbs the main hash table
 StyleOptions g_style;
@@ -170,6 +171,20 @@ BRC_EXPORT void brc_set_opponent(int trap, int contempt) {
     g_style.adaptive = true;   // ... and digs in when the game turns against it
     search().set_style(g_style);
 }
+// The player's choice of how Barracuda plays. style: 0 = classic (always the best move it finds),
+// 1 = strange. tricky / brilliant: 0..100. goal: one Motif bit from search.h, or 0.
+BRC_EXPORT void brc_set_play(int style, int tricky, int brilliant, int goal, int contempt) {
+    brc_set_opponent(tricky, contempt);
+    g_style.enabled = style != 0;
+    g_style.brilliant = std::clamp(brilliant, 0, 100);
+    g_style.goal = unsigned(goal);
+    // time kept for proving such moves; without it a long last iteration can leave none
+    const int most = std::max({tricky, brilliant, goal ? 100 : 0});
+    g_style.verify_percent = most >= 90 ? 35 : most > 0 ? 20 : 0;
+    search().set_style(g_style);
+}
+// After brc_search: Motif bits of the move played, as a number, then " goal" when it is the goal.
+BRC_EXPORT const char* brc_last_tags() { return g_last_tags.c_str(); }
 // After brc_search: the natural-looking reply the move sets a trap for ("" when it is no trap).
 BRC_EXPORT const char* brc_last_trap() { return g_last_trap.c_str(); }
 // After brc_search: 1 when the move was chosen in defence mode, 0 in attack mode.
@@ -286,6 +301,9 @@ BRC_EXPORT const char* brc_search(const char* fen, const char* moves, int moveti
     g_last_objective = r.objective_best ? r.objective_best.to_uci() : std::string();
     g_last_trap = r.trap_reply ? r.trap_reply.to_uci() : std::string();
     g_last_defending = r.defending;
+    unsigned motifs = r.best ? move_motifs(pos, r.best) : 0;
+    if (r.score < -50) motifs &= ~unsigned(MOTIF_SACRIFICE); // a sacrifice in a lost position is no brilliancy
+    g_last_tags = std::to_string(motifs) + (g_style.enabled && (motifs & g_style.goal) ? " goal" : "");
     int score = stm == WHITE ? r.score : -r.score;
     if (is_mate_score(r.score)) score = score > 0 ? 30000 : -30000;
     std::string pv;

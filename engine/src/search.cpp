@@ -112,8 +112,9 @@ bool Search::should_stop() {
 
 Value Search::evaluate_node() {
     Value v = use_nnue_ ? net_->evaluate(acc_->current(), pos_.side_to_move()) : eval::classical(pos_);
-    if (style_.enabled && style_.hunt) v = hunt_bonus(v);
+    if (style_.enabled && style_.hunt && !style_.goal) v = hunt_bonus(v);
     if (style_.enabled && (style_.aggression > 0 || defending_)) v += aggression_bonus();
+    if (style_.enabled && style_.goal && !defending_) v += pos_.side_to_move() == root_color_ ? goal_potential() : -goal_potential();
     // fade towards a draw as the 50-move counter grows
     v = v * (200 - pos_.rule50()) / 200;
     return std::clamp(v, VALUE_MATED_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
@@ -640,6 +641,8 @@ int move_strangeness(const Position& pos, Move m) {
     return s;
 }
 
+static Value goal_floor(Value score);
+
 void Search::apply_style(const Position& root, const MoveList& root_moves, std::int64_t full_hard_ms, SearchResult& result) {
     // the caller asked us to stop: play what we have
     if (stop_.load(std::memory_order_relaxed) && !time_up_) return;
@@ -654,6 +657,20 @@ void Search::apply_style(const Position& root, const MoveList& root_moves, std::
     pos_ = root;
     if (use_nnue_) acc_->reset(*net_, pos_);
 
+    const bool level = !worse && !defending_;
+    if (style_.goal) {
+        // the wanted finish itself, then a move that sets it up
+        const int margin = !level ? 0 : result.score - goal_floor(result.score);
+        if (try_motif(root_moves, result, style_.goal, margin) || (level && try_goal_setup(root_moves, result))) {
+            stop_.store(false, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (style_.brilliant > 0 && level && result.score < 900 &&
+        try_motif(root_moves, result, MOTIF_SACRIFICE, std::clamp(style_.brilliant, 0, 100) / 2)) {
+        stop_.store(false, std::memory_order_relaxed);
+        return;
+    }
     if (style_.trap > 0 && try_trap(root_moves, result, worse || defending_)) {
         stop_.store(false, std::memory_order_relaxed);
         return;
@@ -697,6 +714,179 @@ void Search::apply_style(const Position& root, const MoveList& root_moves, std::
         }
     }
     stop_.store(false, std::memory_order_relaxed);
+}
+
+// The score the goal must keep: close to the best move while the game is open; once clearly
+// winning, half of the advantage may be spent on finishing the way the player asked for.
+static Value goal_floor(Value score) { return score > 400 ? Value(std::max(300, score / 2)) : Value(score - 60); }
+
+unsigned move_motifs(const Position& pos, Move m) {
+    const Color us = pos.side_to_move(), them = ~us;
+    const PieceType pt = type_of(pos.piece_on(m.from()));
+    unsigned r = 0;
+    Position p = pos;
+    p.do_move(m);
+    if (!m.is_castle() && !m.is_promotion() && !pos.see_ge(m, -200)) {
+        MoveList replies; // it is only offered if it can really be taken (not while a check must be answered)
+        generate_moves(p, replies);
+        for (Move x : replies)
+            if (x.to() == m.to()) {
+                r |= MOTIF_SACRIFICE;
+                if (pt == QUEEN) r |= MOTIF_QUEEN_SACRIFICE;
+                break;
+            }
+    }
+    const Bitboard to = square_bb(m.to()), checkers = p.checkers();
+    const PieceType now = type_of(p.piece_on(m.to()));
+    const Bitboard hits = now == PAWN ? attacks::pawn(us, m.to()) : attacks::piece(now, m.to(), p.pieces());
+    const bool hits_queen = (hits & p.pieces(them, QUEEN)) != 0;
+    if (!m.is_castle() && (checkers & ~to)) {
+        r |= MOTIF_DISCOVERED_CHECK;
+        if (hits_queen) r |= MOTIF_DISCOVERED_QUEEN;
+        if (checkers & to) r |= MOTIF_DOUBLE_CHECK;
+    }
+    if (now != KING && now != QUEEN) {
+        int targets = popcount(hits & p.pieces(them, KING, QUEEN));
+        if (now != ROOK) targets += popcount(hits & p.pieces(them, ROOK));
+        if (now == PAWN) targets += popcount(hits & p.pieces(them, KNIGHT, BISHOP));
+        if (targets >= 2) {
+            r |= MOTIF_FORK;
+            if (hits_queen) r |= MOTIF_QUEEN_FORK;
+        }
+    }
+    return r;
+}
+
+// Centipawns for piece placements from which the goal can be reached (the engine's own side):
+// a battery on the enemy king with one own piece in the way for discovered checks, a knight one
+// jump from a royal fork for forks. Small, so it steers the choice between similar moves.
+Value Search::goal_potential() const {
+    const Color us = root_color_, them = ~us;
+    const Square k = pos_.king_square(them);
+    int v = 0;
+    // keep what the goal needs on the board: the enemy queen, own knights, own sliders
+    if ((style_.goal & (MOTIF_QUEEN_FORK | MOTIF_DISCOVERED_QUEEN)) && pos_.pieces(them, QUEEN)) v += 80;
+    if ((style_.goal & MOTIF_QUEEN_SACRIFICE) && pos_.pieces(us, QUEEN)) v += 60;
+    if (!(style_.goal & MOTIF_QUEEN_SACRIFICE)) v += 25 * std::min(2, popcount(pos_.pieces(us, KNIGHT)));
+    if (style_.goal & (MOTIF_DISCOVERED_CHECK | MOTIF_DISCOVERED_QUEEN | MOTIF_DOUBLE_CHECK)) {
+        Bitboard s = (attacks::bishop(k, 0) & pos_.pieces(us, BISHOP, QUEEN)) | (attacks::rook(k, 0) & pos_.pieces(us, ROOK, QUEEN));
+        while (s) {
+            const Bitboard between = between_bb(pop_lsb(s), k) & ~square_bb(k) & pos_.pieces();
+            if (popcount(between) == 1 && (between & pos_.pieces(us))) v += (between & pos_.pieces(us, PAWN)) ? 15 : 60;
+        }
+    }
+    if (style_.goal & (MOTIF_FORK | MOTIF_QUEEN_FORK)) {
+        Bitboard prey = pos_.pieces(them, QUEEN);
+        if (style_.goal & MOTIF_FORK) prey |= pos_.pieces(them, ROOK);
+        Bitboard spots = 0;
+        while (prey) spots |= attacks::knight(pop_lsb(prey));
+        spots &= attacks::knight(k) & ~pos_.pieces(us);
+        Bitboard n = pos_.pieces(us, KNIGHT);
+        while (spots && n) {
+            Bitboard hop = attacks::knight(pop_lsb(n));
+            if (hop & spots) { v += 60; continue; }
+            for (Bitboard h = hop & ~pos_.pieces(us); h;) if (attacks::knight(pop_lsb(h)) & spots) { v += 20; break; }
+        }
+    }
+    return Value(std::min(v, 240));
+}
+
+// Null-window proof that `m` scores at least `threshold`: a cheap reduced-depth filter, then the full depth.
+bool Search::prove(Move m, Value threshold, int depth, Value& v) {
+    make(m);
+    v = -negamax(-threshold, -threshold + 1, std::max(1, depth - 2) - 1, 1, true);
+    if (v >= threshold && !stop_.load(std::memory_order_relaxed)) v = -negamax(-threshold, -threshold + 1, depth - 1, 1, true);
+    unmake();
+    return v >= threshold && !stop_.load(std::memory_order_relaxed);
+}
+
+void Search::adopt(SearchResult& r, Move m, Value v, Move reply) {
+    if (m == r.best) return;
+    r.best = m;
+    r.ponder = reply;
+    r.pv.assign(1, m);
+    if (reply) r.pv.push_back(reply);
+    r.score = v;
+    r.styled = true;
+}
+
+// Plays a move with the wanted motif when it costs at most `margin`. True when one is played
+// (including when the best move already is one).
+bool Search::try_motif(const MoveList& root_moves, SearchResult& result, unsigned wanted, int margin) {
+    if (move_motifs(pos_, result.best) & wanted) return true;
+    for (Move m : root_moves) {
+        if (should_stop()) return false;
+        Value v;
+        if ((move_motifs(pos_, m) & wanted) && prove(m, result.score - margin, result.depth, v)) {
+            adopt(result, m, v);
+            return true;
+        }
+    }
+    return false;
+}
+
+// One step ahead: a sound move after which the replies a person is likely to play allow the goal.
+bool Search::try_goal_setup(const MoveList& root_moves, SearchResult& result) {
+    const int depth = result.depth;
+    struct Cand { Move m; int k; };
+    std::vector<Cand> cands;
+    for (Move m : root_moves) {
+        pos_.do_move(m);
+        const int k = goal_potential() + int(style_rng_() % 4) + (m == result.best ? 15 : 0);
+        pos_.undo_move();
+        cands.push_back({m, k});
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.k > b.k; });
+    if (cands.size() > 8) cands.resize(8);
+    // the goal must pay: a sacrifice only has to hold the score, the others have to win something
+    // (when already winning, it only has to stay winning)
+    const Value floor = goal_floor(result.score);
+    const Value pays = result.score > 400 ? floor : result.score + (style_.goal & MOTIF_QUEEN_SACRIFICE ? 0 : 80);
+    Move best_move, best_reply;
+    Value best_v = 0;
+    float best_p = 0.12f;
+    std::vector<RankedMove> replies;
+    for (const Cand& c : cands) {
+        if (should_stop()) break;
+        make(c.m);
+        replies.clear();
+        if (human_) { Position copy = pos_; human_rank(copy, replies); }
+        else if (const Move nat = shallow_best(1, 2)) replies.push_back({nat, 1.0f});
+        float p = 0.0f;
+        Move first;
+        for (std::size_t i = 0; i < replies.size() && i < 5; ++i) {
+            make(replies[i].move);
+            MoveList mine;
+            generate_moves(pos_, mine);
+            bool works = false;
+            for (Move g : mine) {
+                if (!(move_motifs(pos_, g) & style_.goal)) continue;
+                make(g);
+                works = -negamax(-pays, -pays + 1, std::max(1, depth - 5), 3, true) >= pays;
+                unmake();
+                if (works || stop_.load(std::memory_order_relaxed)) break;
+            }
+            unmake();
+            if (stop_.load(std::memory_order_relaxed)) break;
+            if (works) {
+                p += replies[i].p;
+                if (!first) first = replies[i].move;
+            }
+        }
+        unmake();
+        if (stop_.load(std::memory_order_relaxed)) break;
+        Value v = result.score;
+        if (p > best_p && (c.m == result.best || prove(c.m, std::min(result.score - 30, floor), depth, v))) {
+            best_move = c.m;
+            best_reply = first;
+            best_v = v;
+            best_p = p;
+            if (p > 0.6f) break;
+        }
+    }
+    if (!best_move) return false;
+    adopt(result, best_move, best_v, best_reply);
+    return true;
 }
 
 // Best move for the side to move at `ply` by a shallow full-width search: the opponent model.

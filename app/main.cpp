@@ -477,6 +477,8 @@ int cmd_style_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
     so.margin_percent = int(a.num("margin", 100));
     so.verify_percent = int(a.num("verify", 0));
     so.trap = int(a.num("trap", 0));
+    so.goal = unsigned(a.num("goal", 0));
+    so.brilliant = int(a.num("brilliant", 0));
     so.contempt = int(a.num("contempt", 0));
     so.hunt = a.num("hunt", 0) != 0;
     so.aggression = int(a.num("aggr", 0));
@@ -661,6 +663,59 @@ int cmd_train_human(const Args& a) {
     return 0;
 }
 
+// How often each goal is reached against the human-like opponent, without and with the goal set.
+int cmd_goal_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
+    const int games = int(a.num("games", 10)), ms = int(a.num("movetime", 100));
+    const unsigned goal = unsigned(a.num("goal", MOTIF_QUEEN_FORK));
+    const int brilliant = int(a.num("brilliant", 0));
+    std::shared_ptr<const HumanModel> hm;
+    if (a.has("human")) hm = HumanModel::load(a.get("human"));
+    for (int on = 0; on < 2; ++on) {
+        int reached = 0, wins = 0, losses = 0, sacs = 0;
+        for (int g = 0; g < games && !g_stop; ++g) {
+            std::mt19937_64 rng(std::uint64_t(1000 + g + int(a.num("seed", 0))));
+            Search engine(16), human(4);
+            engine.set_network(net);
+            if (hm) { engine.set_human_model(hm); human.set_human_model(hm); }
+            StyleOptions so;
+            so.enabled = so.hunt = so.adaptive = true;
+            so.aggression = 100;
+            so.contempt = 40;
+            so.verify_percent = on ? 35 : 0;
+            so.goal = on ? goal : 0;
+            so.brilliant = on ? brilliant : 0;
+            so.seed = std::uint64_t(g + 1);
+            engine.set_style(so);
+            Position pos;
+            for (int i = 0; i < 4; ++i) { const MoveList l = legal_moves(pos); pos.do_move(l.moves[rng() % std::size_t(l.size)]); }
+            const Color us = (g & 1) ? BLACK : WHITE;
+            GameResult res = GameResult::ONGOING;
+            bool hit = false;
+            for (int ply = 0; ply < 240 && !g_stop && (res = game_result(pos)) == GameResult::ONGOING; ++ply) {
+                Move m;
+                if (pos.side_to_move() == us) {
+                    SearchLimits lim;
+                    lim.movetime_ms = ms;
+                    const SearchResult r = engine.go(pos, lim);
+                    m = r.best;
+                    const unsigned t = move_motifs(pos, m);
+                    if ((t & goal) && !hit) { hit = true; so.goal = 0; engine.set_style(so); } // reached: now just win
+                    if ((t & MOTIF_SACRIFICE) && r.score > -50 && r.score < 900) ++sacs;
+                } else {
+                    m = human.predict_human(pos, rng() % 5 == 0 ? 1 : 2);
+                }
+                pos.do_move(m);
+            }
+            reached += hit;
+            if (res == (us == WHITE ? GameResult::WHITE_WINS : GameResult::BLACK_WINS)) ++wins;
+            else if (res == GameResult::WHITE_WINS || res == GameResult::BLACK_WINS) ++losses;
+        }
+        std::printf("%-8s goal reached in %d of %d games, wins %d, losses %d, sacrifices %d\n", on ? "with:" : "without:", reached, games, wins, losses, sacs);
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 int cmd_suite(const Args& a, std::shared_ptr<const nnue::Network> net) {
     std::vector<SuitePosition> suite;
     if (a.has("file")) {
@@ -838,6 +893,8 @@ void usage() {
         "  barracuda-cli selfplay --games N --depth D [--nodes N] [--threads T] [--style] [--out selfplay.txt]\n"
         "  barracuda-cli style-test [--games 20] [--movetime 200]   strange style vs normal play (how often, how costly)\n"
         "  barracuda-cli trap-test [--games 10] [--movetime 100]    traps on/off against a human-like opponent (moves to win)\n"
+        "  barracuda-cli goal-test [--goal 2] [--brilliant 0] [--games 10] [--human human.mdl]   how often a goal is reached\n"
+        "                           goals: 1 fork, 2 queen fork, 4 discovered check, 8 discovered check on the queen, 16 double check, 64 queen sacrifice\n"
         "  barracuda-cli train --data selfplay.txt [--out barracuda.bnn] [--net init.bnn] [--epochs N]\n"
         "                      [--batch N] [--lr X] [--lambda X] [--threads N] [--max-samples N]\n"
         "  barracuda-cli suite [--file wac.epd] [--movetime ms]   tactical suite + Elo estimate\n"
@@ -885,6 +942,7 @@ int main(int argc, char** argv) {
     if (sub == "suite") return cmd_suite(args, net);
     if (sub == "match") return cmd_match(args, net);
     if (sub == "style-test") return cmd_style_test(args, net);
+    if (sub == "goal-test") return cmd_goal_test(args, net);
     if (sub == "trap-test") return cmd_trap_test(args, net);
     if (sub == "publish") return cmd_publish(args);
     if (sub == "import-games") return cmd_import_games(args, net);

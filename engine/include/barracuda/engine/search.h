@@ -71,8 +71,26 @@ enum class EvalMode { AUTO, CLASSICAL, NNUE };
 // them only if a verification search proves it loses at most `style_margin(best)` centipawns compared
 // with the best move. The margin is 0 when the position is bad, small when it is close, and grows
 // when the engine is clearly winning - so it is precise when it matters and bizarre when it can afford it.
+
+// What a move does tactically (bit mask, see move_motifs).
+enum Motif : unsigned {
+    MOTIF_FORK = 1,             // the moved piece attacks two valuable targets at once
+    MOTIF_QUEEN_FORK = 2,       // ... and one of them is the queen
+    MOTIF_DISCOVERED_CHECK = 4, // moving a piece out of the way gives check with the piece behind it
+    MOTIF_DISCOVERED_QUEEN = 8, // discovered check while the moved piece hits the queen
+    MOTIF_DOUBLE_CHECK = 16,
+    MOTIF_SACRIFICE = 32,       // gives up at least two pawns of material on the square it lands on
+    MOTIF_QUEEN_SACRIFICE = 64
+};
+unsigned move_motifs(const Position& pos, Move m);
+
 struct StyleOptions {
     bool enabled = false;
+    // One Motif the engine tries to finish the opponent with (0 = none): it plays it as soon as a
+    // search proves it sound, picks moves after which the likely replies allow it, and values the
+    // piece placements that lead to it.
+    unsigned goal = 0;
+    int brilliant = 0; // 0..100: how much evaluation a sound sacrifice may cost (up to 0.5 pawn)
     // share of the move time kept aside for proving strange moves. 0 = only the time the
     // main search leaves unused (it stops early rather than start an iteration it cannot finish):
     // measured to cost nothing, while holding back 30% cost about 50 Elo
@@ -179,6 +197,11 @@ private:
     std::mt19937_64 style_rng_{12345};
     void apply_style(const Position& root, const MoveList& root_moves, std::int64_t full_hard_ms, SearchResult& result);
     bool try_trap(const MoveList& root_moves, SearchResult& result, bool no_risk);
+    bool prove(Move m, Value threshold, int depth, Value& v);
+    void adopt(SearchResult& r, Move m, Value v, Move reply = Move());
+    bool try_motif(const MoveList& root_moves, SearchResult& result, unsigned wanted, int margin);
+    bool try_goal_setup(const MoveList& root_moves, SearchResult& result);
+    Value goal_potential() const;
     Move shallow_best(int ply, int depth);
     Value hunt_bonus(Value v) const;
     Value aggression_bonus() const;

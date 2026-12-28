@@ -498,6 +498,32 @@ TEST(import_pgn) {
     std::remove(o2.moves_out.c_str());
 }
 
+TEST(goals_and_motifs) {
+    auto motifs = [](const char* fen, const char* uci) { Position p(fen); return move_motifs(p, parse_uci_move(p, uci)); };
+    CHECK(motifs("4k3/8/8/3N4/8/8/8/4K3 w - - 0 1", "d5c7") == 0);
+    CHECK(motifs("q3k3/8/8/3N4/8/8/8/4K3 w - - 0 1", "d5c7") == (MOTIF_FORK | MOTIF_QUEEN_FORK));
+    // rook behind a knight on the e-file: the knight moves with check from the rook and hits the queen
+    const char* disc = "4k3/3p1p2/1q6/8/4N3/8/8/4RK2 w - - 0 1";
+    CHECK(motifs(disc, "e4c5") == MOTIF_DISCOVERED_CHECK);
+    CHECK((motifs("4k3/8/8/q7/4N3/8/8/4RK2 w - - 0 1", "e4c3") & (MOTIF_DISCOVERED_CHECK | MOTIF_DISCOVERED_QUEEN)) == MOTIF_DISCOVERED_CHECK);
+    CHECK(motifs("4k3/8/1q6/8/4N3/8/8/4RK2 w - - 0 1", "e4c5") & MOTIF_DISCOVERED_CHECK);
+    CHECK(motifs("4k3/8/8/8/1q2N3/8/8/4RK2 w - - 0 1", "e4c3") == MOTIF_DISCOVERED_CHECK);
+    CHECK(motifs("4k3/1q6/8/8/4N3/8/8/4RK2 w - - 0 1", "e4c5") & MOTIF_DISCOVERED_QUEEN);
+    CHECK(motifs("4k3/8/8/8/4N3/8/8/4RK2 w - - 0 1", "e4f6") & MOTIF_DOUBLE_CHECK);
+    CHECK(motifs("4k3/3p1ppp/8/8/8/8/3Q4/4K3 w - - 0 1", "d2d7") & MOTIF_QUEEN_SACRIFICE);
+    // the goal is played when it is sound, and a mate is still preferred to it
+    Search s(8);
+    StyleOptions so;
+    so.enabled = true;
+    so.goal = MOTIF_DISCOVERED_QUEEN;
+    s.set_style(so);
+    SearchLimits lim;
+    lim.depth = 6;
+    Position p("4k3/1q3p2/8/8/4N3/8/5PPP/4R1K1 w - - 0 1");
+    CHECK(move_motifs(p, s.go(p, lim).best) & MOTIF_DISCOVERED_QUEEN);
+    CHECK(s.go(Position("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1"), lim).best.to_uci() == "d1d8");
+}
+
 TEST(human_model) {
     // feature sanity
     Position pos("rnbqkb1r/pppp1ppp/5n2/4p3/4P3/3P1N2/PPP2PPP/RNBQKB1R b KQkq - 0 3");
