@@ -47,11 +47,18 @@ struct SearchInfo {
     bool nnue = false;
 };
 
+// Labels after Chess.com's published definitions. Brilliant: a piece sacrifice that is the best or nearly
+// the best move, in a position that is not bad afterwards and was not already won without it.
+// Tricky: a Good move or Inaccuracy (0.02 to 0.10 points lost) that is a sacrifice or a tactical threat
+// the best move does not make; retreats and recaptures do not count.
+enum class MoveLabel { None, Brilliant, Tricky };
+
 struct SearchResult {
     Move best;
     Move objective_best; // what plain search preferred (differs from `best` when the style chose another move)
     bool styled = false;
     Move trap_reply;     // set when `best` is a trap: the most likely reply that loses
+    MoveLabel label = MoveLabel::None;
     float trap_prob = 0; // chance (by the human model) that the opponent falls for it
     bool defending = false; // adaptive style: this move was chosen in defence mode
     Move ponder;
@@ -79,10 +86,17 @@ enum Motif : unsigned {
     MOTIF_DISCOVERED_CHECK = 4, // moving a piece out of the way gives check with the piece behind it
     MOTIF_DISCOVERED_QUEEN = 8, // discovered check while the moved piece hits the queen
     MOTIF_DOUBLE_CHECK = 16,
-    MOTIF_SACRIFICE = 32,       // gives up at least two pawns of material on the square it lands on
-    MOTIF_QUEEN_SACRIFICE = 64
+    MOTIF_SACRIFICE = 32,       // the opponent can win a piece (not just a pawn) for less than it is worth
+    MOTIF_QUEEN_SACRIFICE = 64,
+    MOTIF_MATE_THREAT = 128     // threatens mate in one
 };
 unsigned move_motifs(const Position& pos, Move m);
+
+// Expected points (0 lost .. 1 won) of a score, and back. Chess.com grades moves by expected points
+// lost; its curve also depends on the players' ratings and is not public, so this is the usual logistic one.
+double expected_points(Value cp);
+Value points_to_cp(double ep);
+
 
 struct StyleOptions {
     bool enabled = false;
@@ -90,7 +104,8 @@ struct StyleOptions {
     // search proves it sound, picks moves after which the likely replies allow it, and values the
     // piece placements that lead to it.
     unsigned goal = 0;
-    int brilliant = 0; // 0..100: how much evaluation a sound sacrifice may cost (up to 0.5 pawn)
+    int brilliant = 0; // 0..100: how eagerly it looks for Brilliant moves
+    int tricky = 0;    // 0..100: how often it plays a Tricky move when it can afford one
     // share of the move time kept aside for proving strange moves. 0 = only the time the
     // main search leaves unused (it stops early rather than start an iteration it cannot finish):
     // measured to cost nothing, while holding back 30% cost about 50 Elo
@@ -200,7 +215,10 @@ private:
     bool prove(Move m, Value threshold, int depth, Value& v);
     void adopt(SearchResult& r, Move m, Value v, Move reply = Move());
     bool try_motif(const MoveList& root_moves, SearchResult& result, unsigned wanted, int margin);
-    bool try_goal_setup(const MoveList& root_moves, SearchResult& result);
+    bool try_goal_setup(const MoveList& root_moves, SearchResult& result, unsigned goal);
+    bool try_brilliant(const MoveList& root_moves, SearchResult& result);
+    bool try_tricky(const MoveList& root_moves, SearchResult& result);
+    bool best_is_brilliant(const MoveList& root_moves, const SearchResult& result);
     Value goal_potential() const;
     Move shallow_best(int ply, int depth);
     Value hunt_bonus(Value v) const;

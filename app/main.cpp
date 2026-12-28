@@ -479,6 +479,7 @@ int cmd_style_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
     so.trap = int(a.num("trap", 0));
     so.goal = unsigned(a.num("goal", 0));
     so.brilliant = int(a.num("brilliant", 0));
+    so.tricky = int(a.num("tricky", 0));
     so.contempt = int(a.num("contempt", 0));
     so.hunt = a.num("hunt", 0) != 0;
     so.aggression = int(a.num("aggr", 0));
@@ -670,8 +671,10 @@ int cmd_goal_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
     const int brilliant = int(a.num("brilliant", 0));
     std::shared_ptr<const HumanModel> hm;
     if (a.has("human")) hm = HumanModel::load(a.get("human"));
-    for (int on = 0; on < 2; ++on) {
-        int reached = 0, wins = 0, losses = 0, sacs = 0;
+    std::ofstream dump; // --dump FILE: every move Barracuda played, with its label (to check with another engine)
+    if (a.has("dump")) dump.open(a.get("dump"));
+    for (int on = a.has("only") ? 1 : 0; on < 2; ++on) {
+        int reached = 0, wins = 0, losses = 0, brill = 0, tricks = 0;
         for (int g = 0; g < games && !g_stop; ++g) {
             std::mt19937_64 rng(std::uint64_t(1000 + g + int(a.num("seed", 0))));
             Search engine(16), human(4);
@@ -681,9 +684,10 @@ int cmd_goal_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
             so.enabled = so.hunt = so.adaptive = true;
             so.aggression = 100;
             so.contempt = 40;
-            so.verify_percent = on ? 35 : 0;
+            so.verify_percent = on ? int(a.num("verify", 35)) : 0;
             so.goal = on ? goal : 0;
             so.brilliant = on ? brilliant : 0;
+            so.tricky = on ? int(a.num("tricky", 0)) : 0;
             so.seed = std::uint64_t(g + 1);
             engine.set_style(so);
             Position pos;
@@ -700,7 +704,9 @@ int cmd_goal_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
                     m = r.best;
                     const unsigned t = move_motifs(pos, m);
                     if ((t & goal) && !hit) { hit = true; so.goal = 0; engine.set_style(so); } // reached: now just win
-                    if ((t & MOTIF_SACRIFICE) && r.score > -50 && r.score < 900) ++sacs;
+                    brill += r.label == MoveLabel::Brilliant;
+                    tricks += r.label == MoveLabel::Tricky;
+                    if (dump && on) dump << pos.fen() << "|" << m.to_uci() << "|" << (r.label == MoveLabel::Brilliant ? 'B' : r.label == MoveLabel::Tricky ? 'T' : '-') << "\n";
                 } else {
                     m = human.predict_human(pos, rng() % 5 == 0 ? 1 : 2);
                 }
@@ -710,7 +716,7 @@ int cmd_goal_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
             if (res == (us == WHITE ? GameResult::WHITE_WINS : GameResult::BLACK_WINS)) ++wins;
             else if (res == GameResult::WHITE_WINS || res == GameResult::BLACK_WINS) ++losses;
         }
-        std::printf("%-8s goal reached in %d of %d games, wins %d, losses %d, sacrifices %d\n", on ? "with:" : "without:", reached, games, wins, losses, sacs);
+        std::printf("%-8s goal reached in %d of %d games, wins %d, losses %d, brilliant %d, tricky %d\n", on ? "with:" : "without:", reached, games, wins, losses, brill, tricks);
         std::fflush(stdout);
     }
     return 0;

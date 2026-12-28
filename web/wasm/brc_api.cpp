@@ -172,18 +172,19 @@ BRC_EXPORT void brc_set_opponent(int trap, int contempt) {
     search().set_style(g_style);
 }
 // The player's choice of how Barracuda plays. style: 0 = classic (always the best move it finds),
-// 1 = strange. tricky / brilliant: 0..100. goal: one Motif bit from search.h, or 0.
-BRC_EXPORT void brc_set_play(int style, int tricky, int brilliant, int goal, int contempt) {
-    brc_set_opponent(tricky, contempt);
+// 1 = strange. tricky / brilliant: 0..100. trap: how readily this player falls for traps. goal: one Motif bit from search.h, or 0.
+BRC_EXPORT void brc_set_play(int style, int tricky, int brilliant, int goal, int contempt, int trap) {
+    brc_set_opponent(trap, contempt);
+    g_style.tricky = std::clamp(tricky, 0, 100);
     g_style.enabled = style != 0;
     g_style.brilliant = std::clamp(brilliant, 0, 100);
     g_style.goal = unsigned(goal);
     // time kept for proving such moves; without it a long last iteration can leave none
     const int most = std::max({tricky, brilliant, goal ? 100 : 0});
-    g_style.verify_percent = most >= 90 ? 35 : most > 0 ? 20 : 0;
+    g_style.verify_percent = most >= 90 ? 50 : most > 0 ? 30 : 0;
     search().set_style(g_style);
 }
-// After brc_search: Motif bits of the move played, as a number, then " goal" when it is the goal.
+// After brc_search: Motif bits of the move played, its label (B brilliant, T tricky, - none), then "goal" when it is the goal.
 BRC_EXPORT const char* brc_last_tags() { return g_last_tags.c_str(); }
 // After brc_search: the natural-looking reply the move sets a trap for ("" when it is no trap).
 BRC_EXPORT const char* brc_last_trap() { return g_last_trap.c_str(); }
@@ -302,8 +303,7 @@ BRC_EXPORT const char* brc_search(const char* fen, const char* moves, int moveti
     g_last_trap = r.trap_reply ? r.trap_reply.to_uci() : std::string();
     g_last_defending = r.defending;
     unsigned motifs = r.best ? move_motifs(pos, r.best) : 0;
-    if (r.score < -50) motifs &= ~unsigned(MOTIF_SACRIFICE); // a sacrifice in a lost position is no brilliancy
-    g_last_tags = std::to_string(motifs) + (g_style.enabled && (motifs & g_style.goal) ? " goal" : "");
+    g_last_tags = std::to_string(motifs) + (r.label == MoveLabel::Brilliant ? " B" : r.label == MoveLabel::Tricky ? " T" : " -") + (g_style.enabled && (motifs & g_style.goal) ? " goal" : "");
     int score = stm == WHITE ? r.score : -r.score;
     if (is_mate_score(r.score)) score = score > 0 ? 30000 : -30000;
     std::string pv;

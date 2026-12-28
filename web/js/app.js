@@ -121,8 +121,7 @@ const trapLevel = () => Math.max(15, Math.round(100 * (model.falls + 1) / (model
 // How it plays, from the four selects; read before every search, so a change counts from its next move.
 const AMOUNT = [0, 35, 65, 100];
 const playOptions = () => {
-  const tricky = [0, Math.round(trapLevel() / 2), trapLevel(), 100][Number($('trickySel').value)];
-  return { strange: $('styleSel').value === 'strange', tricky, brilliant: AMOUNT[Number($('brilliantSel').value)], goal: state.goalDone ? 0 : Number($('goalSel').value) }; // once reached, it just finishes the game
+  return { strange: $('styleSel').value === 'strange', tricky: AMOUNT[Number($('trickySel').value)], trap: $('trickySel').value === '0' ? 0 : trapLevel(), brilliant: AMOUNT[Number($('brilliantSel').value)], goal: state.goalDone ? 0 : Number($('goalSel').value) }; // once reached, it just finishes the game
 };
 const showNote = (text) => { els.pv.textContent = text; state.noteUntil = performance.now() + 2500; };
 function renderMode() {
@@ -235,7 +234,7 @@ function renderMoves() {
     const ply = i + (blackStarts ? 1 : 0);
     if (ply % 2 === 0) h += `<li class="no">${first + (ply >> 1)}.</li>`;
     else if (i === 0) h += `<li class="no">${first}.</li><li>…</li>`;
-    h += `<li class="${i === state.sans.length - 1 ? 'cur' : ''}${san.endsWith('!!') ? ' brill' : ''}">${san}</li>`;
+    h += `<li class="${i === state.sans.length - 1 ? 'cur' : ''}${san.endsWith('!!') ? ' brill' : san.endsWith('!?') ? ' trick' : ''}">${san}</li>`;
   });
   els.moves.innerHTML = h;
   els.moves.scrollTop = els.moves.scrollHeight;
@@ -351,7 +350,7 @@ async function maybeEngineMove() {
   const started = performance.now();
   try {
     const o = playOptions();
-    await engine.call('setPlay', o.strange ? 1 : 0, o.tricky, o.brilliant, o.goal, CONTEMPT);
+    await engine.call('setPlay', o.strange ? 1 : 0, o.tricky, o.brilliant, o.goal, CONTEMPT, o.trap);
     res = await engine.call('search', state.startFen, movesStr(), ENGINE.ms, ENGINE.depth);
   } catch (err) {
     state.thinking = false;
@@ -383,12 +382,13 @@ async function maybeEngineMove() {
     renderMode();
   } catch (_) { /* optional */ }
   const deep = res.split(' ')[5] || ''; // "<best> <score> <depth> <nodes> <best> <expected reply> ..."
-  // what kind of move it was: 32 = a sound sacrifice (Motif bits in search.h), "goal" = what the player asked for
+  // B brilliant, T tricky (after Chess.com's definitions, see MoveLabel in search.h), "goal" = what the player asked for
   let mark = '', note = '';
   try {
-    const [bits, reached] = (await engine.call('lastTags')).split(' ');
+    const [, label, reached] = (await engine.call('lastTags')).split(' ');
     const san = await engine.call('san', state.startFen, movesStr(), best);
-    if (Number(bits) & 32) { mark = '!!'; note = t('brilliantNote', { m: san }); }
+    if (label === 'B') { mark = '!!'; note = t('brilliantNote', { m: san }); }
+    if (label === 'T') { mark = '!?'; note = t('trickyNote', { m: san }); }
     if (reached) state.goalDone = true;
     if (reached) note = t('goalNote', { g: t('goal' + $('goalSel').value) });
   } catch (_) { /* optional */ }
@@ -401,6 +401,23 @@ async function maybeEngineMove() {
   try { human = await engine.call('predict', state.startFen, movesStr()); } catch (_) { /* optional */ }
   const ply = state.moves.length;
   if (token === state.token) state.pred = { human, deep, trap, ply };
+}
+
+// The game as PGN, without our !! and !? marks: the point is to let another site judge the moves itself.
+function pgn() {
+  const names = state.human === 'w' ? ['You', 'Barracuda'] : ['Barracuda', 'You'];
+  const result = isOver() ? state.status.split(' ')[0] : '*';
+  const tags = [['Event', 'Barracuda'], ['Site', location.origin + location.pathname], ['Date', new Date().toISOString().slice(0, 10).replaceAll('-', '.')], ['White', names[0]], ['Black', names[1]], ['Result', result]];
+  if (state.startFen !== START_FEN) tags.push(['SetUp', '1'], ['FEN', state.startFen]);
+  const parts = state.startFen.split(' ');
+  let no = Number(parts[5] || 1), white = parts[1] !== 'b';
+  const body = state.sans.map((san, i) => {
+    const head = white ? `${no}. ` : i === 0 ? `${no}... ` : '';
+    if (!white) no++;
+    white = !white;
+    return head + san.replace(/[!?]+$/, '');
+  });
+  return tags.map(([k, v]) => `[${k} "${v}"]`).join('\n') + '\n\n' + [...body, result].join(' ') + '\n';
 }
 
 async function undo() {
@@ -583,7 +600,7 @@ function startDrag(e, from, piece) {
 }
 
 // ---------------------------------------------------------------- boot
-const PLAY_SELECTS = [['styleSel', 'style', 'strange'], ['trickySel', 'tricky', '2'], ['brilliantSel', 'brilliant', '2'], ['goalSel', 'goal', '0']];
+const PLAY_SELECTS = [['styleSel', 'style', 'strange'], ['trickySel', 'tricky', '3'], ['brilliantSel', 'brilliant', '3'], ['goalSel', 'goal', '0']];
 function loadSettings() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem('barracuda-settings') || '{}'); } catch (_) { /* storage unavailable */ }
@@ -699,6 +716,11 @@ async function boot() {
 
   $('newGame').onclick = () => { saveSettings(); newGame(); };
   $('undo').onclick = undo;
+  $('copyPgn').onclick = async () => {
+    try { await navigator.clipboard.writeText(pgn()); } catch (_) { return; }
+    $('copyPgn').textContent = t('copied');
+    setTimeout(() => { $('copyPgn').textContent = t('copyPgn'); }, 1500);
+  };
   $('flip').onclick = () => { state.flipped = !state.flipped; render(); };
   els.color.onchange = saveSettings;
   for (const [id] of PLAY_SELECTS) $(id).onchange = () => { if (id === 'goalSel') state.goalDone = false; $('play').dataset.style = $('styleSel').value; saveSettings(); renderMode(); if (viz) { viz.resize(); } };
