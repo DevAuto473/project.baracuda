@@ -172,8 +172,11 @@ BRC_EXPORT void brc_set_opponent(int trap, int contempt) {
     search().set_style(g_style);
 }
 // The player's choice of how Barracuda plays. style: 0 = classic (always the best move it finds),
-// 1 = strange. tricky / brilliant: 0..100. trap: how readily this player falls for traps. goal: one Motif bit from search.h, or 0.
-BRC_EXPORT void brc_set_play(int style, int tricky, int brilliant, int goal, int contempt, int trap) {
+// 1 = strange. tricky / brilliant: 0..100. trap: how readily this player falls for traps.
+// need: 1 = this game still owes a brilliant move, 2 = tricky moves (add them up). goal: one Motif bit from search.h, or 0.
+BRC_EXPORT void brc_set_play(int style, int tricky, int brilliant, int goal, int contempt, int trap, int need) {
+    g_style.need_brilliant = (need & 1) != 0;
+    g_style.need_tricky = (need & 2) != 0;
     brc_set_opponent(trap, contempt);
     g_style.tricky = std::clamp(tricky, 0, 100);
     g_style.enabled = style != 0;
@@ -181,7 +184,7 @@ BRC_EXPORT void brc_set_play(int style, int tricky, int brilliant, int goal, int
     g_style.goal = unsigned(goal);
     // time kept for proving such moves; without it a long last iteration can leave none
     const int most = std::max({tricky, brilliant, goal ? 100 : 0});
-    g_style.verify_percent = most >= 90 ? 50 : most > 0 ? 30 : 0;
+    g_style.verify_percent = most >= 90 ? 65 : most > 0 ? 30 : 0;
     search().set_style(g_style);
 }
 // After brc_search: Motif bits of the move played, its label (B brilliant, T tricky, - none), then "goal" when it is the goal.

@@ -88,9 +88,11 @@ enum Motif : unsigned {
     MOTIF_DOUBLE_CHECK = 16,
     MOTIF_SACRIFICE = 32,       // the opponent can win a piece (not just a pawn) for less than it is worth
     MOTIF_QUEEN_SACRIFICE = 64,
-    MOTIF_MATE_THREAT = 128     // threatens mate in one
+    MOTIF_MATE_THREAT = 128,    // threatens mate in one
+    MOTIF_WIN_THREAT = 256      // threatens to win a piece that was not hanging before
 };
-unsigned move_motifs(const Position& pos, Move m);
+// Only the motifs in `wanted` are looked for (threats and sacrifices take longer to find).
+unsigned move_motifs(const Position& pos, Move m, unsigned wanted = ~0u);
 
 // Expected points (0 lost .. 1 won) of a score, and back. Chess.com grades moves by expected points
 // lost; its curve also depends on the players' ratings and is not public, so this is the usual logistic one.
@@ -110,6 +112,8 @@ struct StyleOptions {
     // main search leaves unused (it stops early rather than start an iteration it cannot finish):
     // measured to cost nothing, while holding back 30% cost about 50 Elo
     int verify_percent = 0;
+    // Behind on the moves the player asked for in this game (the website counts them): these come first.
+    bool need_brilliant = false, need_tricky = false;
     int margin_percent = 100; // scales style_margin()
     // Traps: 0..100, how readily the opponent falls for the natural-looking reply (the opponent
     // model; the website measures it from the player's own moves). 0 disables traps.

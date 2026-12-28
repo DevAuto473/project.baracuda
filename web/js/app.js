@@ -42,7 +42,15 @@ window.addEventListener('beforeinstallprompt', (e) => {
 });
 window.addEventListener('appinstalled', () => { installPrompt = null; $('installBtn').hidden = true; });
 async function setupPwa() {
+  $('build').textContent = '__BUILD__'.startsWith('__') ? '' : 'v __BUILD__';
   if (!('serviceWorker' in navigator)) return;
+  // A new version took over while this (older) page is open: switch to it at once, or, during a game,
+  // when the next one starts. Without this the old copy stayed until the second refresh.
+  if (navigator.serviceWorker.controller) {
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (state.moves.length) state.updateReady = true; else location.reload();
+    });
+  }
   try {
     await navigator.serviceWorker.register('sw.js');
     await navigator.serviceWorker.ready; // the worker only activates once everything is stored
@@ -120,6 +128,11 @@ const saveModel = () => { try { localStorage.setItem(MODEL_KEY, JSON.stringify(m
 const trapLevel = () => Math.max(15, Math.round(100 * (model.falls + 1) / (model.chances + 2)));
 // How it plays, from the four selects; read before every search, so a change counts from its next move.
 const AMOUNT = [0, 35, 65, 100];
+// On "A lot" Barracuda aims for at least this many in every game: until it has played them they come first.
+const AT_LEAST = { brilliant: 1, tricky: 3 };
+const played = (mark) => state.sans.filter((x) => x.endsWith(mark)).length;
+const owed = () => ($('brilliantSel').value === '3' && played('!!') < AT_LEAST.brilliant ? 1 : 0)
+  + ($('trickySel').value === '3' && played('!?') < AT_LEAST.tricky ? 2 : 0);
 const playOptions = () => {
   return { strange: $('styleSel').value === 'strange', tricky: AMOUNT[Number($('trickySel').value)], trap: $('trickySel').value === '0' ? 0 : trapLevel(), brilliant: AMOUNT[Number($('brilliantSel').value)], goal: state.goalDone ? 0 : Number($('goalSel').value) }; // once reached, it just finishes the game
 };
@@ -150,8 +163,6 @@ async function judgePrediction(uci) {
   try {
     const before = movesStr().split(' ').slice(0, -1).join(' ');
     if (p.trap && uci === p.trap) {
-      if (!/!/.test(state.sans[p.ply - 1])) state.sans[p.ply - 1] += '!?'; // the trap is shown only once it has worked
-      renderMoves();
       showNote(t('trapSprung', { m: await engine.call('san', state.startFen, before, uci) }));
     } else if (hit) showNote(t('predHit', { m: await engine.call('san', state.startFen, before, uci) }));
     else if (p.deep) showNote(t('predMiss', { m: await engine.call('san', state.startFen, before, p.deep) }));
@@ -303,6 +314,7 @@ async function refresh() {
 }
 
 async function newGame() {
+  if (state.updateReady) { location.reload(); return; }
   state.token++;
   state.thinking = false;
   let side = els.color.value;
@@ -350,7 +362,7 @@ async function maybeEngineMove() {
   const started = performance.now();
   try {
     const o = playOptions();
-    await engine.call('setPlay', o.strange ? 1 : 0, o.tricky, o.brilliant, o.goal, CONTEMPT, o.trap);
+    await engine.call('setPlay', o.strange ? 1 : 0, o.tricky, o.brilliant, o.goal, CONTEMPT, o.trap, owed());
     res = await engine.call('search', state.startFen, movesStr(), ENGINE.ms, ENGINE.depth);
   } catch (err) {
     state.thinking = false;

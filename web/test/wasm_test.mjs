@@ -55,15 +55,15 @@ check('prediction after a move list', /^[a-h][1-8][a-h][1-8]/.test(predict(START
   check('human model: a human takes the hanging queen', predict('4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1', '') === 'd2d5');
 }
 {
-  const play = f('brc_set_play', null, ['number', 'number', 'number', 'number', 'number', 'number']), tags = f('brc_last_tags', 'string', []);
+  const play = f('brc_set_play', null, ['number', 'number', 'number', 'number', 'number', 'number', 'number']), tags = f('brc_last_tags', 'string', []);
   const disc = '4k3/1q3p2/8/8/4N3/8/5PPP/4R1K1 w - - 0 1';
-  play(1, 100, 100, 8, 40, 50);
+  play(1, 100, 100, 8, 40, 50, 0);
   search(disc, '', 300, 10);
   check('goal: discovered check on the queen', tags().endsWith(' goal') && (parseInt(tags()) & 8), tags());
-  play(0, 100, 100, 8, 40, 50);
+  play(0, 100, 100, 8, 40, 50, 0);
   search(START, '', 200, 64);
   check('classic style never swaps the best move', f('brc_last_styled', 'number', [])() === 0 && !tags().includes('goal'));
-  play(1, 0, 0, 0, 40, 50);
+  play(1, 0, 0, 0, 40, 50, 0);
 }
 f('brc_set_opponent', null, ['number', 'number'])(100, 40);
 r = search('6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1', '', 200, 8).split(' ');

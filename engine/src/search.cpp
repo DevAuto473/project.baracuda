@@ -647,6 +647,7 @@ int move_strangeness(const Position& pos, Move m) {
 }
 
 static Value goal_floor(Value score);
+static constexpr Value kNotBad = -60; // the position after a Brilliant move must not be worse than this
 
 double expected_points(Value cp) { return 1.0 / (1.0 + std::exp(-0.00368208 * double(cp))); }
 Value points_to_cp(double ep) {
@@ -677,9 +678,18 @@ void Search::apply_style(const Position& root, const MoveList& root_moves, std::
             return;
         }
     }
-    if ((style_.brilliant > 0 && !worse && try_brilliant(root_moves, result)) ||
-        (style_.tricky > 0 && level && int(style_rng_() % 100) < style_.tricky && try_tricky(root_moves, result)) ||
-        (style_.brilliant >= 60 && level && result.score < 500 && try_goal_setup(root_moves, result, MOTIF_SACRIFICE))) {
+    // Setting up a sacrifice gets at most a quarter of the time that is left (more while the game still owes one), so the rest still has some.
+    auto set_up_sacrifice = [&] {
+        if (style_.brilliant < 60 || (worse && !style_.need_brilliant) || result.score > 500 || should_stop()) return false;
+        const auto hard = hard_ms_;
+        if (time_limited_) hard_ms_ = elapsed_ms() + (hard - elapsed_ms()) * (!style_.need_brilliant ? 25 : style_.need_tricky ? 50 : 85) / 100;
+        const bool ok = try_goal_setup(root_moves, result, MOTIF_SACRIFICE);
+        hard_ms_ = hard;
+        if (time_up_) { time_up_ = false; stop_.store(false, std::memory_order_relaxed); }
+        return ok;
+    };
+    if ((style_.brilliant > 0 && result.score >= kNotBad && try_brilliant(root_moves, result)) || set_up_sacrifice() ||
+        (style_.tricky > 0 && int(style_rng_() % 100) < style_.tricky && try_tricky(root_moves, result))) {
         stop_.store(false, std::memory_order_relaxed);
         return;
     }
@@ -732,12 +742,22 @@ void Search::apply_style(const Position& root, const MoveList& root_moves, std::
 // winning, half of the advantage may be spent on finishing the way the player asked for.
 static Value goal_floor(Value score) { return score > 400 ? Value(std::max(300, score / 2)) : Value(score - 60); }
 
-unsigned move_motifs(const Position& pos, Move m) {
+// Enemy pieces (not pawns) the side to move can win: at least a minor piece by exchanges.
+static Bitboard winnable(const Position& p) {
+    MoveList list;
+    generate_moves(p, list, GenType::NOISY);
+    Bitboard r = 0;
+    for (Move x : list)
+        if (x.is_capture() && !x.is_ep() && !x.is_promotion() && type_of(p.piece_on(x.to())) != PAWN && p.see_ge(x, 180)) r |= square_bb(x.to());
+    return r;
+}
+
+unsigned move_motifs(const Position& pos, Move m, unsigned wanted) {
     const Color us = pos.side_to_move(), them = ~us;
     unsigned r = 0;
     Position p = pos;
     p.do_move(m);
-    {
+    if (wanted & (MOTIF_SACRIFICE | MOTIF_QUEEN_SACRIFICE)) {
         // what m wins at once; a sacrifice lets the opponent win clearly more than that
         const int won = m.is_ep() ? PIECE_VALUE[PAWN] : m.is_capture() ? PIECE_VALUE[type_of(pos.piece_on(m.to()))] : 0;
         MoveList replies;
@@ -768,8 +788,9 @@ unsigned move_motifs(const Position& pos, Move m) {
             if (hits_queen) r |= MOTIF_QUEEN_FORK;
         }
     }
-    if (!checkers) { // if the opponent passed, would there be a mate in one?
+    if (!checkers && (wanted & (MOTIF_MATE_THREAT | MOTIF_WIN_THREAT))) { // what if the opponent passed?
         p.do_null_move();
+        if ((wanted & MOTIF_WIN_THREAT) && !m.is_capture() && !pos.in_check() && (winnable(p) & ~winnable(pos))) r |= MOTIF_WIN_THREAT;
         const MoveList mine = legal_moves(p);
         for (Move x : mine) {
             p.do_move(x);
@@ -838,11 +859,11 @@ void Search::adopt(SearchResult& r, Move m, Value v, Move reply) {
 // Plays a move with the wanted motif when it costs at most `margin`. True when one is played
 // (including when the best move already is one).
 bool Search::try_motif(const MoveList& root_moves, SearchResult& result, unsigned wanted, int margin) {
-    if (move_motifs(pos_, result.best) & wanted) return true;
+    if (move_motifs(pos_, result.best, wanted) & wanted) return true;
     for (Move m : root_moves) {
         if (should_stop()) return false;
         Value v;
-        if ((move_motifs(pos_, m) & wanted) && prove(m, result.score - margin, result.depth, v)) {
+        if ((move_motifs(pos_, m, wanted) & wanted) && prove(m, result.score - margin, result.depth, v)) {
             adopt(result, m, v);
             return true;
         }
@@ -852,7 +873,7 @@ bool Search::try_motif(const MoveList& root_moves, SearchResult& result, unsigne
 
 // One step ahead: a sound move after which the replies a person is likely to play allow the goal.
 bool Search::try_goal_setup(const MoveList& root_moves, SearchResult& result, unsigned goal) {
-    const int depth = result.depth;
+    const int depth = goal == MOTIF_SACRIFICE ? std::min(result.depth, 14) : result.depth;
     struct Cand { Move m; int k; };
     std::vector<Cand> cands;
     for (Move m : root_moves) {
@@ -862,14 +883,14 @@ bool Search::try_goal_setup(const MoveList& root_moves, SearchResult& result, un
         cands.push_back({m, k});
     }
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.k > b.k; });
-    if (cands.size() > 8) cands.resize(8);
+    if (cands.size() > 14) cands.resize(14);
     // the goal must pay: a sacrifice only has to hold the score, the others have to win something
     // (when already winning, it only has to stay winning)
     const Value floor = goal == MOTIF_SACRIFICE ? Value(result.score - 15) : goal_floor(result.score);
     const Value pays = result.score > 400 ? floor : result.score + (goal & (MOTIF_QUEEN_SACRIFICE | MOTIF_SACRIFICE) ? 0 : 80);
     Move best_move, best_reply;
     Value best_v = 0;
-    float best_p = 0.12f;
+    float best_p = style_.need_brilliant ? 0.05f : 0.12f;
     std::vector<RankedMove> replies;
     for (const Cand& c : cands) {
         if (should_stop()) break;
@@ -885,7 +906,7 @@ bool Search::try_goal_setup(const MoveList& root_moves, SearchResult& result, un
             generate_moves(pos_, mine);
             bool works = false;
             for (Move g : mine) {
-                if (!(move_motifs(pos_, g) & goal)) continue;
+                if (!(move_motifs(pos_, g, goal) & goal)) continue;
                 make(g);
                 works = -negamax(-pays, -pays + 1, std::max(1, depth - 5), 3, true) >= pays;
                 unmake();
@@ -901,7 +922,7 @@ bool Search::try_goal_setup(const MoveList& root_moves, SearchResult& result, un
         unmake();
         if (stop_.load(std::memory_order_relaxed)) break;
         Value v = result.score;
-        if (p > best_p && (c.m == result.best || prove(c.m, std::min(result.score - 30, floor), depth, v))) {
+        if (p > best_p && (c.m == result.best || prove(c.m, std::min(result.score - (goal == MOTIF_SACRIFICE && style_.need_brilliant ? 45 : 30), floor), depth, v))) {
             best_move = c.m;
             best_reply = first;
             best_v = v;
@@ -916,7 +937,7 @@ bool Search::try_goal_setup(const MoveList& root_moves, SearchResult& result, un
 
 // Is the best move a Brilliant one?
 bool Search::best_is_brilliant(const MoveList& root_moves, const SearchResult& r) {
-    if (r.score < 0 || root_moves.size < 2 || r.depth < 4 || !(move_motifs(pos_, r.best) & MOTIF_SACRIFICE)) return false;
+    if (r.score < kNotBad || root_moves.size < 2 || r.depth < 4 || !(move_motifs(pos_, r.best, MOTIF_SACRIFICE) & MOTIF_SACRIFICE)) return false;
     if (expected_points(r.score) < 0.88) return true;
     // winning: only if nothing else wins as clearly
     const auto stop = stop_.load(std::memory_order_relaxed);
@@ -937,15 +958,20 @@ bool Search::best_is_brilliant(const MoveList& root_moves, const SearchResult& r
     return !other;
 }
 
+// Depth of the proofs for labelled moves. The main search reaches 20 and more in the browser; proving every
+// candidate that deep used up the time before one was found.
+static constexpr int kLabelProof = 14;
+
 // A sacrifice that costs (nearly) nothing.
 bool Search::try_brilliant(const MoveList& root_moves, SearchResult& result) {
     const double best = expected_points(result.score);
+    const int proof = std::min(result.depth, kLabelProof);
     if (best >= 0.88) return false; // already winning without it
-    const Value need = std::max(points_to_cp(best - 0.015), Value(0));
+    const Value need = std::max(points_to_cp(best - 0.015), kNotBad);
     for (Move m : root_moves) {
         if (should_stop()) return false;
         Value v;
-        if (m != result.best && (move_motifs(pos_, m) & MOTIF_SACRIFICE) && prove(m, need, result.depth, v)) {
+        if (m != result.best && (move_motifs(pos_, m, MOTIF_SACRIFICE) & MOTIF_SACRIFICE) && prove(m, need, proof, v)) {
             adopt(result, m, v);
             result.label = MoveLabel::Brilliant;
             return true;
@@ -955,50 +981,67 @@ bool Search::try_brilliant(const MoveList& root_moves, SearchResult& result) {
 }
 
 // A Good move or Inaccuracy that is hard to meet. Aimed at the middle of the 0.02 .. 0.10 band, because
-// another engine will not agree to the last centipawn; never one that leaves Barracuda worse.
+// another engine will not agree to the last centipawn; never one that leaves Barracuda clearly worse.
 bool Search::try_tricky(const MoveList& root_moves, SearchResult& result) {
     const double best = expected_points(result.score);
-    if (best < 0.52 || best > 0.97) return false;
-    constexpr unsigned kKinds = MOTIF_SACRIFICE | MOTIF_FORK | MOTIF_MATE_THREAT | MOTIF_DISCOVERED_CHECK;
+    const int proof = std::min(result.depth, kLabelProof);
+    // often: also in a level game, down to slightly worse for Barracuda
+    const bool often = style_.tricky >= 90;
+    const bool need = style_.need_tricky;
+    if (best < (need ? 0.42 : often ? 0.46 : 0.52) || best > 0.98) return false;
+    constexpr unsigned kKinds = MOTIF_SACRIFICE | MOTIF_FORK | MOTIF_MATE_THREAT | MOTIF_DISCOVERED_CHECK | MOTIF_WIN_THREAT;
     const unsigned best_kind = move_motifs(pos_, result.best) & kKinds;
-    const Value low = points_to_cp(std::max(best - 0.08, 0.48)), high = points_to_cp(best - 0.04);
+    const Value low = points_to_cp(std::max(best - 0.065, need ? 0.36 : often ? 0.40 : 0.48)), high = points_to_cp(best - 0.02);
     const Color us = pos_.side_to_move();
     const Move last = pos_.history_size() > 1 ? pos_.last_move() : Move();
+    struct Cand { Move m; int k; };
+    std::vector<Cand> cands;
+    for (Move m : root_moves) {
+        if (m == result.best || (m.is_capture() && last && last.to() == m.to())) continue; // a recapture
+        const PieceType pt = type_of(pos_.piece_on(m.from()));
+        if (pt != PAWN && relative_rank(us, m.to()) < relative_rank(us, m.from())) continue; // a retreat
+        const unsigned kind = move_motifs(pos_, m, kKinds) & kKinds;
+        if (!kind || (kind & best_kind)) continue;
+        // sacrifices first, then forks, mate threats and discovered checks, then threats to win a piece
+        cands.push_back({m, (kind & MOTIF_SACRIFICE ? 20 : kind != MOTIF_WIN_THREAT ? 10 : 0) + int(style_rng_() % 8)});
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.k > b.k; });
     Move fallback;
     Value fallback_v = 0;
     std::vector<RankedMove> replies;
-    for (Move m : root_moves) {
+    for (const Cand& c : cands) {
         if (should_stop()) break;
-        if (m == result.best || (m.is_capture() && last && last.to() == m.to())) continue;
-        const PieceType pt = type_of(pos_.piece_on(m.from()));
-        if (pt != PAWN && relative_rank(us, m.to()) < relative_rank(us, m.from())) continue; // retreat
-        const unsigned kind = move_motifs(pos_, m) & kKinds;
-        if (!kind || (kind & best_kind)) continue;
-        Value v, over;
-        if (!prove(m, low, result.depth, v)) continue;
-        if (prove(m, high, result.depth, over) || stop_.load(std::memory_order_relaxed)) continue; // as good as the best: not tricky
+        Value v = 0, over;
+        // a quick look at every candidate, then a deeper one at those that stay inside the band
+        bool inside = true;
+        for (int d : {std::min(proof, 9), std::clamp(result.depth - 3, 1, 15)}) {
+            inside = prove(c.m, low, d, v) && !prove(c.m, high, d, over) && !stop_.load(std::memory_order_relaxed);
+            if (!inside) break;
+        }
+        if (!inside) continue;
         // hard to meet: the reply people are most likely to play gives back what the move cost
-        make(m);
+        make(c.m);
         replies.clear();
         if (human_) { Position copy = pos_; human_rank(copy, replies); }
         else if (const Move nat = shallow_best(1, 2)) replies.push_back({nat, 1.0f});
         bool hard = false;
         if (!replies.empty()) {
             make(replies[0].move);
-            hard = negamax(result.score - 1, result.score, std::max(1, result.depth - 3), 2, true) >= result.score;
+            hard = negamax(result.score - 1, result.score, std::max(1, proof - 3), 2, true) >= result.score;
             unmake();
         }
         unmake();
         if (stop_.load(std::memory_order_relaxed)) hard = false;
         if (hard) {
-            adopt(result, m, v, replies[0].move);
+            adopt(result, c.m, v, replies[0].move);
             result.trap_reply = replies[0].move;
             result.label = MoveLabel::Tricky;
             return true;
         }
-        if (!fallback) fallback = m, fallback_v = v;
+        if (!fallback) fallback = c.m, fallback_v = v;
     }
-    if (!fallback || style_.tricky < 90) return false;
+    // no such reply: a level game is only risked for it when the player asked for a lot of them
+    if (!fallback || !often || (best < 0.6 && !need && style_rng_() % 4 == 0)) return false;
     adopt(result, fallback, fallback_v);
     result.label = MoveLabel::Tricky;
     return true;

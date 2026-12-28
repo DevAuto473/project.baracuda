@@ -27,7 +27,7 @@ async function init(net, useNnue, human) {
     lastStyled: w('brc_last_styled', 'number', []),
     lastObjective: w('brc_last_objective', 'string', []),
     setOpponent: w('brc_set_opponent', null, ['number', 'number']),
-    setPlay: w('brc_set_play', null, ['number', 'number', 'number', 'number', 'number', 'number']),
+    setPlay: w('brc_set_play', null, ['number', 'number', 'number', 'number', 'number', 'number', 'number']),
     lastTags: w('brc_last_tags', 'string', []),
     lastTrap: w('brc_last_trap', 'string', []),
     lastDefending: w('brc_last_defending', 'number', []),
