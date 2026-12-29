@@ -51,7 +51,8 @@ struct SearchInfo {
 // the best move, in a position that is not bad afterwards and was not already won without it.
 // Tricky: a Good move or Inaccuracy (0.02 to 0.10 points lost) that is a sacrifice or a tactical threat
 // the best move does not make; retreats and recaptures do not count.
-enum class MoveLabel { None, Brilliant, Tricky };
+// Gamble (not a Chess.com label): a speculative sacrifice in Tal's style, see Search::try_tal.
+enum class MoveLabel { None, Brilliant, Tricky, Gamble };
 
 struct SearchResult {
     Move best;
@@ -106,6 +107,10 @@ struct StyleOptions {
     // search proves it sound, picks moves after which the likely replies allow it, and values the
     // piece placements that lead to it.
     unsigned goal = 0;
+    // Mikhail Tal's way: the initiative counts more than material. Material given up is mostly forgiven
+    // while the attack on the king runs, and sacrifices are chosen by what a person is likely to answer,
+    // not only by the best defence.
+    bool tal = false;
     int brilliant = 0; // 0..100: how eagerly it looks for Brilliant moves
     int tricky = 0;    // 0..100: how often it plays a Tricky move when it can afford one
     // share of the move time kept aside for proving strange moves. 0 = only the time the
@@ -122,7 +127,8 @@ struct StyleOptions {
     int contempt = 0;
     // Once clearly winning, steer for the mate (losing king to the edge) instead of more material.
     bool hunt = false;
-    // Attack hunger, 0..100: the engine values its own pieces bearing on the enemy king's
+    // Attack hunger, 0..300 (above 100: fury - pawn storms, all pieces towards the king, queens stay on,
+    // and it keeps attacking until it is clearly losing): the engine values its own pieces bearing on the enemy king's
     // surroundings (from the opening on), so it builds attacks instead of quiet edges.
     int aggression = 0;
     // Switch between attack (aggression on) and defence (guard its own king, no gambles) according
@@ -222,6 +228,10 @@ private:
     bool try_goal_setup(const MoveList& root_moves, SearchResult& result, unsigned goal);
     bool try_brilliant(const MoveList& root_moves, SearchResult& result);
     bool try_tricky(const MoveList& root_moves, SearchResult& result);
+    bool try_tal(const MoveList& root_moves, SearchResult& result);
+    double human_points(Move m, int depth, double& best_defence);
+    bool try_labelled(const Position& root, const MoveList& root_moves, SearchResult& result);
+    std::unique_ptr<Search> judge_; // grades brilliant and tricky moves without the style's own preferences
     bool best_is_brilliant(const MoveList& root_moves, const SearchResult& result);
     Value goal_potential() const;
     Move shallow_best(int ply, int depth);

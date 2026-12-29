@@ -75,6 +75,7 @@ void Search::new_game() {
     defending_ = false;
     defending_by_[WHITE] = defending_by_[BLACK] = false;
     last_score_[WHITE] = last_score_[BLACK] = 0;
+    if (judge_) judge_->new_game();
     std::fill(&killers_[0][0], &killers_[0][0] + sizeof(killers_) / sizeof(Move), Move());
     std::fill(&history_[0][0][0], &history_[0][0][0] + sizeof(history_) / sizeof(int), 0);
 }
@@ -154,6 +155,47 @@ static int king_pressure(const Position& pos, Color attacker) {
     return units * (2 + attackers);
 }
 
+// What an all-out attack looks like before the pieces hit the king itself: pawns running at him, pieces
+// close to him, his own pawns gone from in front of him, and the queen still on the board.
+static int fury(const Position& pos, Color us) {
+    const Color them = ~us;
+    const Square k = pos.king_square(them);
+    const int kf = file_of(k), kr = rank_of(k);
+    int v = pos.pieces(us, QUEEN) ? 45 : 0;
+    for (Bitboard b = pos.pieces(us, PAWN); b;) {
+        const Square s = pop_lsb(b);
+        if (std::abs(file_of(s) - kf) <= 1) v += 7 * std::max(0, relative_rank(us, s) - 2);
+    }
+    for (Bitboard b = pos.pieces(us, KNIGHT, BISHOP) | pos.pieces(us, ROOK, QUEEN); b;) {
+        const Square s = pop_lsb(b);
+        v += 4 * (7 - std::max(std::abs(file_of(s) - kf), std::abs(rank_of(s) - kr)));
+    }
+    v += 16 * std::max(0, 3 - popcount(attacks::king(k) & pos.pieces(them, PAWN)));
+    return v;
+}
+
+// Material behind is forgiven (up to 70%) as long as more pieces attack the king than defend him, more so
+// when his pawns are gone or he is still in the middle.
+static int compensation(const Position& pos, Color us) {
+    const Color them = ~us;
+    int behind = pos.non_pawn_material(them) - pos.non_pawn_material(us) + PIECE_VALUE[PAWN] * (popcount(pos.pieces(them, PAWN)) - popcount(pos.pieces(us, PAWN)));
+    if (behind <= 50) return 0;
+    const Square k = pos.king_square(them);
+    const Bitboard zone = attacks::king(k) | square_bb(k);
+    auto count = [&](Color c) {
+        int n = 0;
+        for (PieceType pt : {KNIGHT, BISHOP, ROOK, QUEEN})
+            for (Bitboard b = pos.pieces(c, pt); b;) n += (attacks::piece(pt, pop_lsb(b), pos.pieces()) & zone) != 0;
+        return n;
+    };
+    const int attackers = count(us);
+    if (attackers < 2) return 0;
+    const int shield = popcount(attacks::king(k) & pos.pieces(them, PAWN));
+    const bool centre = file_of(k) >= 3 && file_of(k) <= 5;
+    const int percent = std::clamp(22 * attackers - 10 * count(them) + 8 * std::max(0, 3 - shield) + (centre ? 12 : 0), 0, 70);
+    return std::min(behind, 1000) * percent / 100;
+}
+
 // Attack mode: the engine is rewarded for its own pressure on the enemy king (the opponent is not
 // credited the same way, so it is optimistic about attacking). Defence mode: it is instead
 // penalised for the opponent's pressure on its own king, and digs in until the danger has passed.
@@ -162,7 +204,12 @@ Value Search::aggression_bonus() const {
     const Color us = root_color_;
     int bonus;
     if (defending_) bonus = -std::min(160, king_pressure(pos_, ~us));
-    else bonus = std::min(160, king_pressure(pos_, us) * std::clamp(style_.aggression, 0, 150) / 100);
+    else {
+        const int a = std::clamp(style_.aggression, 0, 300);
+        bonus = std::min(a > 100 ? 300 : 160, king_pressure(pos_, us) * a / 100);
+        if (a > 100) bonus += fury(pos_, us) * (a - 100) / 200;
+        if (style_.tal) bonus += compensation(pos_, us);
+    }
     return Value(pos_.side_to_move() == us ? bonus : -bonus);
 }
 
@@ -461,8 +508,9 @@ SearchResult Search::go(const Position& root, const SearchLimits& limits, const 
     if (style_.enabled && style_.adaptive) {
         bool& d = defending_by_[root_color_];
         const Value last = last_score_[root_color_];
-        if (!d && last < -60) d = true;
-        else if (d && last > -10) d = false;
+        const int give_up = style_.tal ? -1200 : style_.aggression > 100 ? -350 : -60, back = style_.tal ? -900 : style_.aggression > 100 ? -200 : -10;
+        if (!d && last < give_up) d = true;
+        else if (d && last > back) d = false;
         defending_ = d;
     } else {
         defending_ = false;
@@ -582,7 +630,8 @@ SearchResult Search::go(const Position& root, const SearchLimits& limits, const 
     result.objective_best = result.best;
     last_score_[root_color_] = result.score;
     result.defending = defending_;
-    if (!limits.infinite && result.best) {
+    // (in the strange style the judge grades the moves instead, see try_labelled)
+    if (!limits.infinite && result.best && (!style_.enabled || is_mate_score(result.score))) {
         pos_ = root_copy;
         if (use_nnue_) acc_->reset(*net_, pos_);
         if (best_is_brilliant(root_moves, result)) result.label = MoveLabel::Brilliant;
@@ -646,6 +695,10 @@ int move_strangeness(const Position& pos, Move m) {
     return s;
 }
 
+// Depth of the proofs for labelled moves. The main search reaches 20 and more in the browser; proving every
+// candidate that deep used up the time before one was found.
+static constexpr int kLabelProof = 14;
+
 static Value goal_floor(Value score);
 static constexpr Value kNotBad = -60; // the position after a Brilliant move must not be worse than this
 
@@ -688,8 +741,7 @@ void Search::apply_style(const Position& root, const MoveList& root_moves, std::
         if (time_up_) { time_up_ = false; stop_.store(false, std::memory_order_relaxed); }
         return ok;
     };
-    if ((style_.brilliant > 0 && result.score >= kNotBad && try_brilliant(root_moves, result)) || set_up_sacrifice() ||
-        (style_.tricky > 0 && int(style_rng_() % 100) < style_.tricky && try_tricky(root_moves, result))) {
+    if (((style_.brilliant > 0 || style_.tricky > 0 || style_.tal) && try_labelled(root, root_moves, result)) || set_up_sacrifice()) {
         stop_.store(false, std::memory_order_relaxed);
         return;
     }
@@ -935,6 +987,93 @@ bool Search::try_goal_setup(const MoveList& root_moves, SearchResult& result, un
     return true;
 }
 
+// Looks for a Brilliant or Tricky move and grades it neutrally: a second searcher without the attack
+// hunger and the other preferences first finds the best move, then compares the candidates with it.
+bool Search::try_labelled(const Position& root, const MoveList& root_moves, SearchResult& result) {
+    if (!judge_) judge_ = std::make_unique<Search>(8);
+    Search& j = *judge_;
+    j.net_ = net_;
+    j.eval_mode_ = eval_mode_;
+    j.human_ = human_;
+    const auto seed = style_rng_();
+    j.style_ = style_;
+    j.style_.enabled = false;
+    j.style_rng_.seed(seed);
+    const std::int64_t left = time_limited_ ? std::max<std::int64_t>(10, (hard_ms_ - elapsed_ms()) * (style_.need_brilliant ? 70 : 85) / 100) : 0;
+    SearchLimits l;
+    l.depth = std::min(result.depth, kLabelProof);
+    if (left) l.movetime_ms = std::max<std::int64_t>(5, left * 45 / 100), l.move_overhead_ms = 0;
+    SearchResult r = j.go(root, l);
+    if (!r.best || r.depth < 6) return false;
+    bool found = style_.brilliant > 0 && r.label == MoveLabel::Brilliant;
+    if (!found && !is_mate_score(r.score)) {
+        j.stop_.store(false, std::memory_order_relaxed);
+        j.time_up_ = false;
+        j.hard_ms_ = left;
+        j.pos_ = root;
+        if (j.use_nnue_) j.acc_->reset(*net_, j.pos_);
+        found = (style_.brilliant > 0 && r.score >= kNotBad && j.try_brilliant(root_moves, r)) ||
+                (style_.tal && j.try_tal(root_moves, r)) ||
+                (style_.tricky > 0 && int(style_rng_() % 100) < style_.tricky && j.try_tricky(root_moves, r));
+    }
+    if (!found) return false;
+    adopt(result, r.best, r.score, r.ponder);
+    result.trap_reply = r.trap_reply;
+    result.label = r.label;
+    return true;
+}
+
+// Expected points of `m` against a person: the likely replies weighted by the human model, and the best
+// defence for whatever they are not expected to play.
+double Search::human_points(Move m, int depth, double& best_defence) {
+    std::vector<RankedMove> replies;
+    make(m);
+    best_defence = expected_points(-negamax(-VALUE_INFINITE, VALUE_INFINITE, depth, 1, true));
+    if (human_) { Position copy = pos_; human_rank(copy, replies); }
+    else if (const Move nat = shallow_best(1, 2)) replies.push_back({nat, 0.6f});
+    double sum = 0.0, covered = 0.0;
+    for (std::size_t i = 0; i < replies.size() && i < 6 && covered < 0.9 && !stop_.load(std::memory_order_relaxed); ++i) {
+        make(replies[i].move);
+        sum += replies[i].p * expected_points(negamax(-VALUE_INFINITE, VALUE_INFINITE, std::max(1, depth - 1), 2, true));
+        unmake();
+        covered += replies[i].p;
+    }
+    unmake();
+    return sum + std::max(0.0, 1.0 - covered) * best_defence;
+}
+
+// A sacrifice Tal would play: even with the best defence there is still something left, and against the
+// replies a person is likely to choose it does at least as well as the objectively best move.
+bool Search::try_tal(const MoveList& root_moves, SearchResult& result) {
+    const int depth = std::clamp(result.depth - 4, 4, 9);
+    const Square k = pos_.king_square(~pos_.side_to_move());
+    struct Cand { Move m; int k; };
+    std::vector<Cand> cands;
+    for (Move m : root_moves) {
+        if (m == result.best || !(move_motifs(pos_, m, MOTIF_SACRIFICE) & MOTIF_SACRIFICE)) continue;
+        Position t = pos_;
+        t.do_move(m);
+        // checks, then captures near the king, then the rest
+        cands.push_back({m, (t.in_check() ? 20 : 0) + (m.is_capture() ? 8 : 0) - std::max(std::abs(file_of(m.to()) - file_of(k)), std::abs(rank_of(m.to()) - rank_of(k)))});
+    }
+    if (cands.empty()) return false;
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.k > b.k; });
+    if (cands.size() > 12) cands.resize(12);
+    double true_points = 0.0;
+    double best = human_points(result.best, depth, true_points) - 0.02;
+    Move pick;
+    for (const Cand& c : cands) {
+        if (should_stop()) break;
+        const double e = human_points(c.m, depth, true_points);
+        if (stop_.load(std::memory_order_relaxed)) break;
+        if (true_points >= 0.25 && e >= best) best = e, pick = c.m;
+    }
+    if (!pick) return false;
+    adopt(result, pick, points_to_cp(best));
+    result.label = MoveLabel::Gamble;
+    return true;
+}
+
 // Is the best move a Brilliant one?
 bool Search::best_is_brilliant(const MoveList& root_moves, const SearchResult& r) {
     if (r.score < kNotBad || root_moves.size < 2 || r.depth < 4 || !(move_motifs(pos_, r.best, MOTIF_SACRIFICE) & MOTIF_SACRIFICE)) return false;
@@ -957,10 +1096,6 @@ bool Search::best_is_brilliant(const MoveList& root_moves, const SearchResult& r
     stop_.store(stop, std::memory_order_relaxed);
     return !other;
 }
-
-// Depth of the proofs for labelled moves. The main search reaches 20 and more in the browser; proving every
-// candidate that deep used up the time before one was found.
-static constexpr int kLabelProof = 14;
 
 // A sacrifice that costs (nearly) nothing.
 bool Search::try_brilliant(const MoveList& root_moves, SearchResult& result) {
@@ -1014,7 +1149,7 @@ bool Search::try_tricky(const MoveList& root_moves, SearchResult& result) {
         Value v = 0, over;
         // a quick look at every candidate, then a deeper one at those that stay inside the band
         bool inside = true;
-        for (int d : {std::min(proof, 9), std::clamp(result.depth - 3, 1, 15)}) {
+        for (int d : {std::min(proof, 9), result.depth}) {
             inside = prove(c.m, low, d, v) && !prove(c.m, high, d, over) && !stop_.load(std::memory_order_relaxed);
             if (!inside) break;
         }

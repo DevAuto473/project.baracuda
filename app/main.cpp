@@ -688,6 +688,8 @@ int cmd_goal_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
             so.goal = on ? goal : 0;
             so.brilliant = on ? brilliant : 0;
             so.tricky = on ? int(a.num("tricky", 0)) : 0;
+            so.tal = on && a.num("tal", 0) != 0;
+            if (so.tal) so.aggression = 300, so.contempt = 100;
             so.seed = std::uint64_t(g + 1);
             engine.set_style(so);
             Position pos;

@@ -63,6 +63,8 @@ check('prediction after a move list', /^[a-h][1-8][a-h][1-8]/.test(predict(START
   play(0, 100, 100, 8, 40, 50, 0);
   search(START, '', 200, 64);
   check('classic style never swaps the best move', f('brc_last_styled', 'number', [])() === 0 && !tags().includes('goal'));
+  play(2, 100, 100, 0, 40, 50, 3);
+  check('Tal style plays a legal move and still takes the mate', search('6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1', '', 200, 8).startsWith('d1d8') && /^[a-h]/.test(search(START, 'e2e4 e7e5', 300, 64)));
   play(1, 0, 0, 0, 40, 50, 0);
 }
 f('brc_set_opponent', null, ['number', 'number'])(100, 40);

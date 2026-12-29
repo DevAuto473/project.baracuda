@@ -111,7 +111,7 @@ const state = {
   status: 'ongoing', human: 'w', flipped: false, last: null, selected: null,
   thinking: false, token: 0, ready: false, evalWhite: 0, drag: null, error: null,
   finished: false, thanks: null, thanksTimer: 0,
-  pred: null, noteUntil: 0, read: { hit: 0, total: 0 }, defending: null,
+  pred: null, noteUntil: 0, read: { hit: 0, total: 0 }, defending: null, gambles: 0, goalDone: false,
 };
 
 // ---------------------------------------------------------------- opponent model
@@ -134,8 +134,21 @@ const played = (mark) => state.sans.filter((x) => x.endsWith(mark)).length;
 const owed = () => ($('brilliantSel').value === '3' && played('!!') < AT_LEAST.brilliant ? 1 : 0)
   + ($('trickySel').value === '3' && played('!?') < AT_LEAST.tricky ? 2 : 0);
 const playOptions = () => {
-  return { strange: $('styleSel').value === 'strange', tricky: AMOUNT[Number($('trickySel').value)], trap: $('trickySel').value === '0' ? 0 : trapLevel(), brilliant: AMOUNT[Number($('brilliantSel').value)], goal: state.goalDone ? 0 : Number($('goalSel').value) }; // once reached, it just finishes the game
+  return { strange: $('styleSel').value !== 'classic', tal: $('styleSel').value === 'tal', tricky: AMOUNT[Number($('trickySel').value)], trap: $('trickySel').value === '0' ? 0 : trapLevel(), brilliant: AMOUNT[Number($('brilliantSel').value)], goal: state.goalDone ? 0 : Number($('goalSel').value) }; // once reached, it just finishes the game
 };
+// What this game's settings are and how far along they are, under the chips.
+function renderPlan() {
+  const o = playOptions(), sel = (id) => $(id).selectedOptions[0].textContent, parts = [];
+  if (!o.strange) parts.push(t('planClassic'));
+  else {
+    parts.push(t(o.tal ? 'planTal' : 'planAttack'));
+    if (o.tal) parts.push(`${t('sacs')} \u2066${state.gambles}\u2069`);
+    if (o.tricky) parts.push(`${t('tricky')} \u2066${played('!?')}${o.tricky === 100 ? '/' + AT_LEAST.tricky : ''}\u2069`);
+    if (o.brilliant) parts.push(`${t('brilliant')} \u2066${played('!!')}${o.brilliant === 100 ? '/' + AT_LEAST.brilliant : ''}\u2069`);
+    if ($('goalSel').value !== '0') parts.push(`${sel('goalSel')} ${state.goalDone ? '✓' : '…'}`);
+  }
+  $('plan').textContent = parts.join(' · ');
+}
 const showNote = (text) => { els.pv.textContent = text; state.noteUntil = performance.now() + 2500; };
 function renderMode() {
   els.mode.textContent = state.defending === null ? '-' : $('styleSel').value === 'classic' ? t('modeClassic') : t(state.defending ? 'modeDefence' : 'modeAttack');
@@ -248,6 +261,7 @@ function renderMoves() {
     h += `<li class="${i === state.sans.length - 1 ? 'cur' : ''}${san.endsWith('!!') ? ' brill' : san.endsWith('!?') ? ' trick' : ''}">${san}</li>`;
   });
   els.moves.innerHTML = h;
+  renderPlan();
   els.moves.scrollTop = els.moves.scrollHeight;
 }
 
@@ -326,7 +340,7 @@ async function newGame() {
   state.startFen = customFen || START_FEN;
   state.moves = []; state.sans = []; state.last = null; state.selected = null; state.evalWhite = 0;
   els.pv.innerHTML = '&nbsp;'; els.depth.textContent = '-'; els.nps.textContent = '-'; renderThinking();
-  state.pred = null; state.noteUntil = 0; state.read = { hit: 0, total: 0 }; state.defending = null; state.goalDone = false; renderRead(); renderMode();
+  state.pred = null; state.noteUntil = 0; state.read = { hit: 0, total: 0 }; state.defending = null; state.goalDone = false; state.gambles = 0; renderRead(); renderMode();
   // clear the old game right away instead of after the engine round-trips
   state.fen = state.startFen; state.legal = []; state.status = 'ongoing'; state.inCheck = false;
   render();
@@ -362,7 +376,7 @@ async function maybeEngineMove() {
   const started = performance.now();
   try {
     const o = playOptions();
-    await engine.call('setPlay', o.strange ? 1 : 0, o.tricky, o.brilliant, o.goal, CONTEMPT, o.trap, owed());
+    await engine.call('setPlay', o.tal ? 2 : o.strange ? 1 : 0, o.tricky, o.brilliant, o.goal, CONTEMPT, o.trap, owed());
     res = await engine.call('search', state.startFen, movesStr(), ENGINE.ms, ENGINE.depth);
   } catch (err) {
     state.thinking = false;
@@ -401,6 +415,7 @@ async function maybeEngineMove() {
     const san = await engine.call('san', state.startFen, movesStr(), best);
     if (label === 'B') { mark = '!!'; note = t('brilliantNote', { m: san }); }
     if (label === 'T') { mark = '!?'; note = t('trickyNote', { m: san }); }
+    if (label === 'G') { state.gambles++; note = t('talNote', { m: san }); }
     if (reached) state.goalDone = true;
     if (reached) note = t('goalNote', { g: t('goal' + $('goalSel').value) });
   } catch (_) { /* optional */ }
@@ -612,11 +627,12 @@ function startDrag(e, from, piece) {
 }
 
 // ---------------------------------------------------------------- boot
-const PLAY_SELECTS = [['styleSel', 'style', 'strange'], ['trickySel', 'tricky', '3'], ['brilliantSel', 'brilliant', '3'], ['goalSel', 'goal', '0']];
+const PLAY_SELECTS = [['styleSel', 'style', 'tal'], ['trickySel', 'tricky', '3'], ['brilliantSel', 'brilliant', '3'], ['goalSel', 'goal', '0']];
 function loadSettings() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem('barracuda-settings') || '{}'); } catch (_) { /* storage unavailable */ }
   els.color.value = saved.color || 'w';
+  if (saved.style === 'strange' && !saved.v) saved.style = 'tal'; // saved before Tal existed, when strange was the only attacking style
   for (const [id, key, first] of PLAY_SELECTS) {
     $(id).value = saved[key] ?? first;
     if (!$(id).value) $(id).value = first; // an option that no longer exists
@@ -624,7 +640,7 @@ function loadSettings() {
   $('play').dataset.style = $('styleSel').value;
 }
 function saveSettings() {
-  try { localStorage.setItem('barracuda-settings', JSON.stringify({ color: els.color.value, ...Object.fromEntries(PLAY_SELECTS.map(([id, key]) => [key, $(id).value])) })); } catch (_) { /* ignore */ }
+  try { localStorage.setItem('barracuda-settings', JSON.stringify({ v: 2, color: els.color.value, ...Object.fromEntries(PLAY_SELECTS.map(([id, key]) => [key, $(id).value])) })); } catch (_) { /* ignore */ }
 }
 
 let netInfo = { manifest: null, nnue: false, hasNet: false };
@@ -735,7 +751,7 @@ async function boot() {
   };
   $('flip').onclick = () => { state.flipped = !state.flipped; render(); };
   els.color.onchange = saveSettings;
-  for (const [id] of PLAY_SELECTS) $(id).onchange = () => { if (id === 'goalSel') state.goalDone = false; $('play').dataset.style = $('styleSel').value; saveSettings(); renderMode(); if (viz) { viz.resize(); } };
+  for (const [id] of PLAY_SELECTS) $(id).onchange = () => { if (id === 'goalSel') state.goalDone = false; $('play').dataset.style = $('styleSel').value; saveSettings(); renderMode(); renderPlan(); showNote(t('planChanged')); if (viz) { viz.resize(); } };
 }
 
 boot();
