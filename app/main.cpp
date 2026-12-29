@@ -674,7 +674,7 @@ int cmd_goal_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
     std::ofstream dump; // --dump FILE: every move Barracuda played, with its label (to check with another engine)
     if (a.has("dump")) dump.open(a.get("dump"));
     for (int on = a.has("only") ? 1 : 0; on < 2; ++on) {
-        int reached = 0, wins = 0, losses = 0, brill = 0, tricks = 0;
+        int reached = 0, wins = 0, losses = 0, brill = 0, tricks = 0, games_b = 0, games_t = 0;
         for (int g = 0; g < games && !g_stop; ++g) {
             std::mt19937_64 rng(std::uint64_t(1000 + g + int(a.num("seed", 0))));
             Search engine(16), human(4);
@@ -697,12 +697,16 @@ int cmd_goal_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
             const Color us = (g & 1) ? BLACK : WHITE;
             GameResult res = GameResult::ONGOING;
             bool hit = false;
+            int gb = 0, gt = 0;
             for (int ply = 0; ply < 240 && !g_stop && (res = game_result(pos)) == GameResult::ONGOING; ++ply) {
                 Move m;
                 if (pos.side_to_move() == us) {
                     SearchLimits lim;
                     lim.movetime_ms = ms;
+                    if (on && a.num("need", 0)) { so.need_brilliant = gb < 1; so.need_tricky = gt < 3; engine.set_style(so); }
                     const SearchResult r = engine.go(pos, lim);
+                    gb += r.label == MoveLabel::Brilliant;
+                    gt += r.label == MoveLabel::Tricky;
                     m = r.best;
                     const unsigned t = move_motifs(pos, m);
                     if ((t & goal) && !hit) { hit = true; so.goal = 0; engine.set_style(so); } // reached: now just win
@@ -715,10 +719,12 @@ int cmd_goal_test(const Args& a, std::shared_ptr<const nnue::Network> net) {
                 pos.do_move(m);
             }
             reached += hit;
+            games_b += gb > 0;
+            games_t += gt >= 3;
             if (res == (us == WHITE ? GameResult::WHITE_WINS : GameResult::BLACK_WINS)) ++wins;
             else if (res == GameResult::WHITE_WINS || res == GameResult::BLACK_WINS) ++losses;
         }
-        std::printf("%-8s goal reached in %d of %d games, wins %d, losses %d, brilliant %d, tricky %d\n", on ? "with:" : "without:", reached, games, wins, losses, brill, tricks);
+        std::printf("%-8s goal reached in %d of %d games, wins %d, losses %d, brilliant %d (in %d games), tricky %d (3+ in %d)\n", on ? "with:" : "without:", reached, games, wins, losses, brill, games_b, tricks, games_t);
         std::fflush(stdout);
     }
     return 0;

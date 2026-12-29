@@ -700,6 +700,9 @@ int move_strangeness(const Position& pos, Move m) {
 static constexpr int kLabelProof = 14;
 
 static Value goal_floor(Value score);
+// "Completely winning" anyway: no move is Brilliant then. Chess.com does not publish its line; this is
+// about +7, since its curve is flatter for most players' ratings.
+static constexpr double kWon = 0.93;
 static constexpr Value kNotBad = -60; // the position after a Brilliant move must not be worse than this
 
 double expected_points(Value cp) { return 1.0 / (1.0 + std::exp(-0.00368208 * double(cp))); }
@@ -731,11 +734,11 @@ void Search::apply_style(const Position& root, const MoveList& root_moves, std::
             return;
         }
     }
-    // Setting up a sacrifice gets at most a quarter of the time that is left (more while the game still owes one), so the rest still has some.
+    // Setting up a sacrifice gets at most a quarter of the time that is left (while the game still owes one, try_brilliant_setup does this instead), so the rest still has some.
     auto set_up_sacrifice = [&] {
-        if (style_.brilliant < 60 || (worse && !style_.need_brilliant) || result.score > 500 || should_stop()) return false;
+        if (style_.brilliant < 60 || style_.need_brilliant || (worse && !style_.need_brilliant) || result.score > 500 || should_stop()) return false;
         const auto hard = hard_ms_;
-        if (time_limited_) hard_ms_ = elapsed_ms() + (hard - elapsed_ms()) * (!style_.need_brilliant ? 25 : style_.need_tricky ? 50 : 85) / 100;
+        if (time_limited_) hard_ms_ = elapsed_ms() + (hard - elapsed_ms()) * 25 / 100;
         const bool ok = try_goal_setup(root_moves, result, MOTIF_SACRIFICE);
         hard_ms_ = hard;
         if (time_up_) { time_up_ = false; stop_.store(false, std::memory_order_relaxed); }
@@ -1013,6 +1016,7 @@ bool Search::try_labelled(const Position& root, const MoveList& root_moves, Sear
         j.pos_ = root;
         if (j.use_nnue_) j.acc_->reset(*net_, j.pos_);
         found = (style_.brilliant > 0 && r.score >= kNotBad && j.try_brilliant(root_moves, r)) ||
+                (style_.need_brilliant && j.try_brilliant_setup(root_moves, r)) ||
                 (style_.tal && j.try_tal(root_moves, r)) ||
                 (style_.tricky > 0 && int(style_rng_() % 100) < style_.tricky && j.try_tricky(root_moves, r));
     }
@@ -1020,6 +1024,69 @@ bool Search::try_labelled(const Position& root, const MoveList& root_moves, Sear
     adopt(result, r.best, r.score, r.ponder);
     result.trap_reply = r.trap_reply;
     result.label = r.label;
+    return true;
+}
+
+// One move ahead of a Brilliant one: a move close to the best after which a likely reply leaves a piece
+// sacrifice that is (nearly) the best move in a game that is not won yet. Uses up to half the judge's time.
+bool Search::try_brilliant_setup(const MoveList& root_moves, SearchResult& result) {
+    if (expected_points(result.score) > kWon || result.score < -150) return false;
+    const auto hard = hard_ms_;
+    if (time_limited_) hard_ms_ = elapsed_ms() + (hard - elapsed_ms()) * (style_.need_tricky ? 55 : 80) / 100;
+    const int depth = std::clamp(result.depth - 7, 3, 6);
+    const Value sound = points_to_cp(expected_points(result.score) - 0.03);
+    std::vector<Move> order(root_moves.begin(), root_moves.end());
+    std::shuffle(order.begin(), order.end(), style_rng_);
+    std::stable_partition(order.begin(), order.end(), [&](Move m) { return m == result.best; });
+    Move pick, pick_reply;
+    Value pick_v = 0;
+    float best_p = 0.04f;
+    std::vector<RankedMove> replies;
+    for (Move m : order) {
+        if (should_stop()) break;
+        Value v = result.score;
+        if (m != result.best && !prove(m, sound, std::min(result.depth, 8), v)) continue;
+        make(m);
+        replies.clear();
+        if (human_) { Position copy = pos_; human_rank(copy, replies); }
+        else if (const Move nat = shallow_best(1, 2)) replies.push_back({nat, 1.0f});
+        float p = 0.0f;
+        Move first;
+        for (std::size_t i = 0; i < replies.size() && i < 5 && !stop_.load(std::memory_order_relaxed); ++i) {
+            make(replies[i].move);
+            MoveList mine;
+            generate_moves(pos_, mine);
+            Value top = VALUE_INFINITE;
+            for (Move g : mine) {
+                if (!(move_motifs(pos_, g, MOTIF_SACRIFICE) & MOTIF_SACRIFICE)) continue;
+                if (top == VALUE_INFINITE) {
+                    top = negamax(-VALUE_INFINITE, VALUE_INFINITE, depth, 2, true);
+                    if (stop_.load(std::memory_order_relaxed) || expected_points(top) > kWon || top < kNotBad) break;
+                }
+                make(g);
+                const bool works = -negamax(-(top - 12), -(top - 12) + 1, depth, 3, true) >= top - 12;
+                unmake();
+                if (stop_.load(std::memory_order_relaxed)) break;
+                if (works) {
+                    p += replies[i].p;
+                    if (!first) first = replies[i].move;
+                    break;
+                }
+            }
+            unmake();
+        }
+        unmake();
+        if (stop_.load(std::memory_order_relaxed)) break;
+        if (p > best_p && (m == result.best || prove(m, sound, std::min(result.depth, 11), v))) {
+            best_p = p, pick = m, pick_reply = first, pick_v = v;
+            if (p > 0.5f) break;
+        }
+    }
+    hard_ms_ = hard;
+    if (time_up_) { time_up_ = false; stop_.store(false, std::memory_order_relaxed); }
+    if (!pick) return false;
+    result.styled = false;
+    adopt(result, pick, pick_v, pick_reply);
     return true;
 }
 
@@ -1077,7 +1144,7 @@ bool Search::try_tal(const MoveList& root_moves, SearchResult& result) {
 // Is the best move a Brilliant one?
 bool Search::best_is_brilliant(const MoveList& root_moves, const SearchResult& r) {
     if (r.score < kNotBad || root_moves.size < 2 || r.depth < 4 || !(move_motifs(pos_, r.best, MOTIF_SACRIFICE) & MOTIF_SACRIFICE)) return false;
-    if (expected_points(r.score) < 0.88) return true;
+    if (expected_points(r.score) < kWon) return true;
     // winning: only if nothing else wins as clearly
     const auto stop = stop_.load(std::memory_order_relaxed);
     const bool could = can_stop_;
@@ -1085,7 +1152,7 @@ bool Search::best_is_brilliant(const MoveList& root_moves, const SearchResult& r
     stop_.store(false, std::memory_order_relaxed);
     can_stop_ = false; // a handful of short searches
     limits_.nodes = 0;
-    const Value won = points_to_cp(0.88);
+    const Value won = points_to_cp(kWon);
     bool other = false;
     for (Move m : root_moves) {
         Value v;
@@ -1101,7 +1168,7 @@ bool Search::best_is_brilliant(const MoveList& root_moves, const SearchResult& r
 bool Search::try_brilliant(const MoveList& root_moves, SearchResult& result) {
     const double best = expected_points(result.score);
     const int proof = std::min(result.depth, kLabelProof);
-    if (best >= 0.88) return false; // already winning without it
+    if (best >= kWon) return false; // already winning without it
     const Value need = std::max(points_to_cp(best - 0.015), kNotBad);
     for (Move m : root_moves) {
         if (should_stop()) return false;

@@ -228,6 +228,7 @@ private:
     bool try_goal_setup(const MoveList& root_moves, SearchResult& result, unsigned goal);
     bool try_brilliant(const MoveList& root_moves, SearchResult& result);
     bool try_tricky(const MoveList& root_moves, SearchResult& result);
+    bool try_brilliant_setup(const MoveList& root_moves, SearchResult& result);
     bool try_tal(const MoveList& root_moves, SearchResult& result);
     double human_points(Move m, int depth, double& best_defence);
     bool try_labelled(const Position& root, const MoveList& root_moves, SearchResult& result);

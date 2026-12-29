@@ -128,10 +128,10 @@ const saveModel = () => { try { localStorage.setItem(MODEL_KEY, JSON.stringify(m
 const trapLevel = () => Math.max(15, Math.round(100 * (model.falls + 1) / (model.chances + 2)));
 // How it plays, from the four selects; read before every search, so a change counts from its next move.
 const AMOUNT = [0, 35, 65, 100];
-// On "A lot" Barracuda aims for at least this many in every game: until it has played them they come first.
+// Barracuda aims for at least this many in every game (tricky: on "A lot"): until it has played them they come first.
 const AT_LEAST = { brilliant: 1, tricky: 3 };
 const played = (mark) => state.sans.filter((x) => x.endsWith(mark)).length;
-const owed = () => ($('brilliantSel').value === '3' && played('!!') < AT_LEAST.brilliant ? 1 : 0)
+const owed = () => ($('brilliantSel').value !== '0' && played('!!') < AT_LEAST.brilliant ? 1 : 0)
   + ($('trickySel').value === '3' && played('!?') < AT_LEAST.tricky ? 2 : 0);
 const playOptions = () => {
   return { strange: $('styleSel').value !== 'classic', tal: $('styleSel').value === 'tal', tricky: AMOUNT[Number($('trickySel').value)], trap: $('trickySel').value === '0' ? 0 : trapLevel(), brilliant: AMOUNT[Number($('brilliantSel').value)], goal: state.goalDone ? 0 : Number($('goalSel').value) }; // once reached, it just finishes the game
@@ -143,11 +143,23 @@ function renderPlan() {
   else {
     parts.push(t(o.tal ? 'planTal' : 'planAttack'));
     if (o.tal) parts.push(`${t('sacs')} \u2066${state.gambles}\u2069`);
-    if (o.tricky) parts.push(`${t('tricky')} \u2066${played('!?')}${o.tricky === 100 ? '/' + AT_LEAST.tricky : ''}\u2069`);
-    if (o.brilliant) parts.push(`${t('brilliant')} \u2066${played('!!')}${o.brilliant === 100 ? '/' + AT_LEAST.brilliant : ''}\u2069`);
     if ($('goalSel').value !== '0') parts.push(`${sel('goalSel')} ${state.goalDone ? '✓' : '…'}`);
   }
   $('plan').textContent = parts.join(' · ');
+  $('cntB').textContent = played('!!'); $('allB').textContent = t('tallyAll', { n: totals['!!'] });
+  $('cntT').textContent = played('!?'); $('allT').textContent = t('tallyAll', { n: totals['!?'] });
+}
+// All of Barracuda's brilliant and tricky moves in this browser; taken back when the move is undone.
+const totals = (() => {
+  try { return Object.assign({ '!!': 0, '!?': 0 }, JSON.parse(localStorage.getItem('barracuda-tally') || '{}')); } catch (_) { return { '!!': 0, '!?': 0 }; }
+})();
+function tally(mark, by) {
+  if (!(mark in totals)) return;
+  totals[mark] = Math.max(0, totals[mark] + by);
+  try { localStorage.setItem('barracuda-tally', JSON.stringify(totals)); } catch (_) { /* private mode */ }
+  if (by < 0) return;
+  const el = $(mark === '!!' ? 'cntB' : 'cntT').parentElement;
+  el.classList.remove('up'); void el.offsetWidth; el.classList.add('up');
 }
 const showNote = (text) => { els.pv.textContent = text; state.noteUntil = performance.now() + 2500; };
 function renderMode() {
@@ -355,6 +367,7 @@ async function playMove(uci, byEngine, strange = '', mark = '') {
   const mover = parseBoard(state.fen)[sqIndex(uci.slice(0, 2))]; // the piece being moved (FEN letter)
   state.moves.push(uci);
   state.sans.push(san + mark);
+  tally(mark, 1);
   state.last = [sqIndex(uci.slice(0, 2)), sqIndex(uci.slice(2, 4))];
   state.selected = null;
   await refresh();
@@ -458,7 +471,7 @@ async function undo() {
   // go back to the last position where it was the human's turn
   do {
     state.moves.pop();
-    state.sans.pop();
+    tally((state.sans.pop().match(/[!?]{2}$/) || [''])[0], -1);
     await refresh();
   } while (state.moves.length && turn() !== state.human);
   if (!state.moves.length) state.last = null;
